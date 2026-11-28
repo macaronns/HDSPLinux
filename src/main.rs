@@ -92,7 +92,11 @@ const OUT_ADAT10_AVD: usize = 9;
 const OUT_ADAT13_ARG: usize = 12;
 const OUT_ADAT14_ARD: usize = 13;
 
-const AUTOCAL_FREQS: [f32; 5] = [80.0, 250.0, 1000.0, 3500.0, 10000.0];
+const AUTOCAL_FREQS: [f32; 8] = [
+    63.0, 125.0, 250.0, 500.0, 1000.0, 2500.0, 6300.0, 12500.0,
+];
+
+const DBX_RTAM_CAPSULE_OFFSET_DB: [f32; 8] = [-0.5, 0.0, 0.0, 0.0, 0.0, 0.4, 1.4, 1.8];
 
 #[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
 enum ActiveTab {
@@ -112,14 +116,66 @@ enum RoutingMode {
 
 #[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
 enum DbxStereoMode {
-    MonoDualCentered, // 1 prise XLR (ou somme de plusieurs XLR) -> envoyé sur Gauche + Droite
-    MonoSingleCh,     // 1 prise XLR -> 1 seul canal MONO strict
-    StereoTwoXlr,     // 2 prises XLR -> Impair sur Gauche (FL), Pair sur Droite (FR)
+    MonoDualCentered,
+    MonoSingleCh,
+    StereoTwoXlr,
 }
 
 impl Default for DbxStereoMode {
     fn default() -> Self {
         DbxStereoMode::MonoDualCentered
+    }
+}
+
+// Choix du vrai moteur DSP pour l'onglet 2 (FabFilter/Carla, LADSPA C swh-plugins, ou Builtin)
+#[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
+enum VocalDspBackend {
+    CarlaFabFilterRack, // Route les XLR vers Carla (FabFilter Pro-Q3/Pro-C2/Pro-DS/Pro-G via yabridge) -> Micro Virtuel
+    LadspaRealPlugins,  // Vrais plugins C LADSPA (gate_1410.so + sc4m_1916.so) + Biquads dans pipewire-filter-chain
+    BuiltinBiquadsOnly, // Filtres biquads PipeWire internes sans dépendance
+}
+
+impl Default for VocalDspBackend {
+    fn default() -> Self {
+        VocalDspBackend::LadspaRealPlugins
+    }
+}
+
+#[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
+enum RtaMicInputSource {
+    Ada8000Xlr(usize),
+    Ur22Input1,
+    Ur22Input2,
+    Adat1Xlr(usize),
+}
+
+impl Default for RtaMicInputSource {
+    fn default() -> Self {
+        RtaMicInputSource::Ada8000Xlr(0)
+    }
+}
+
+impl RtaMicInputSource {
+    fn label(self) -> String {
+        match self {
+            RtaMicInputSource::Ada8000Xlr(ch) => {
+                format!(
+                    "Behringer ADA8000 — Prise XLR {} (ADAT In {} / AUX{})",
+                    ch + 1,
+                    ch + 9,
+                    ch + 8
+                )
+            }
+            RtaMicInputSource::Ur22Input1 => {
+                "Steinberg UR22mkII — Input 1 (Prise XLR Gauche +48V)".to_string()
+            }
+            RtaMicInputSource::Ur22Input2 => {
+                "Steinberg UR22mkII — Input 2 (Prise XLR Droite +48V)".to_string()
+            }
+            RtaMicInputSource::Adat1Xlr(ch) => {
+                format!("RME ADAT 1 — Canal {} (In {} / AUX{})", ch + 1, ch + 1, ch)
+            }
+        }
     }
 }
 
@@ -200,7 +256,6 @@ fn default_true() -> bool {
 }
 
 fn default_ada8000_xlr_mask() -> [bool; 8] {
-    // Active par défaut XLR 1 et XLR 2 de l'ADA8000 (ADAT 9 et 10 = AUX8 et AUX9)
     [true, true, false, false, false, false, false, false]
 }
 
@@ -208,21 +263,29 @@ fn default_adat1_xlr_mask() -> [bool; 8] {
     [false; 8]
 }
 
+fn default_carla_node_prefix() -> String {
+    "Carla".to_string()
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct Dbx286sConfig {
     enabled: bool,
     #[serde(default)]
+    backend: VocalDspBackend,
+    #[serde(default = "default_carla_node_prefix")]
+    carla_node_prefix: String,
+    #[serde(default)]
     stereo_mode: DbxStereoMode,
     #[serde(default = "default_ada8000_xlr_mask")]
-    ada8000_xlr_enabled: [bool; 8], // Les 8 prises XLR de l'ADA8000 (ADAT 2 : AUX8..AUX15)
+    ada8000_xlr_enabled: [bool; 8],
     #[serde(default = "default_adat1_xlr_mask")]
-    adat1_xlr_enabled: [bool; 8],   // Les 8 canaux ADAT 1 (AUX0..AUX7)
+    adat1_xlr_enabled: [bool; 8],
     #[serde(default = "default_true")]
-    ur22_xlr1_enabled: bool,        // Steinberg UR22mkII Input 1 (Line2)
+    ur22_xlr1_enabled: bool,
     #[serde(default)]
-    ur22_xlr2_enabled: bool,        // Steinberg UR22mkII Input 2 (Line3)
+    ur22_xlr2_enabled: bool,
     #[serde(default)]
-    monitor_to_rme_speakers: bool,  // Écouter la sortie du dbx 286s sur la RME
+    monitor_to_rme_speakers: bool,
     target_source: String,
     preamp_gain_db: f32,
     highpass_80hz: bool,
@@ -242,6 +305,8 @@ impl Default for Dbx286sConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            backend: VocalDspBackend::LadspaRealPlugins,
+            carla_node_prefix: "Carla".to_string(),
             stereo_mode: DbxStereoMode::MonoDualCentered,
             ada8000_xlr_enabled: default_ada8000_xlr_mask(),
             adat1_xlr_enabled: default_adat1_xlr_mask(),
@@ -277,23 +342,47 @@ struct SpeakerEqProfile {
     name: String,
     delay_ms: f32,
     invert_phase: bool,
-    bands: [EqBand; 5],
+    bands: Vec<EqBand>,
 }
 
 impl SpeakerEqProfile {
+    fn default_8_bands() -> Vec<EqBand> {
+        vec![
+            EqBand { enabled: true, freq_hz: 63.0, gain_db: 0.0, q: 1.1 },
+            EqBand { enabled: true, freq_hz: 125.0, gain_db: 0.0, q: 1.2 },
+            EqBand { enabled: true, freq_hz: 250.0, gain_db: 0.0, q: 1.4 },
+            EqBand { enabled: true, freq_hz: 500.0, gain_db: 0.0, q: 1.4 },
+            EqBand { enabled: true, freq_hz: 1000.0, gain_db: 0.0, q: 1.4 },
+            EqBand { enabled: true, freq_hz: 2500.0, gain_db: 0.0, q: 1.4 },
+            EqBand { enabled: true, freq_hz: 6300.0, gain_db: 0.0, q: 1.4 },
+            EqBand { enabled: true, freq_hz: 12500.0, gain_db: 0.0, q: 1.0 },
+        ]
+    }
+
     fn new(name: &str) -> Self {
         Self {
             name: name.to_string(),
             delay_ms: 0.0,
             invert_phase: false,
-            bands: [
-                EqBand { enabled: true, freq_hz: 80.0, gain_db: 0.0, q: 1.0 },
-                EqBand { enabled: true, freq_hz: 250.0, gain_db: 0.0, q: 1.4 },
-                EqBand { enabled: true, freq_hz: 1000.0, gain_db: 0.0, q: 1.4 },
-                EqBand { enabled: true, freq_hz: 3500.0, gain_db: 0.0, q: 1.4 },
-                EqBand { enabled: true, freq_hz: 10000.0, gain_db: 0.0, q: 1.0 },
-            ],
+            bands: Self::default_8_bands(),
         }
+    }
+
+    fn ensure_8_bands(&mut self) {
+        if self.bands.len() < 8 {
+            let defaults = Self::default_8_bands();
+            for i in self.bands.len()..8 {
+                self.bands.push(defaults[i].clone());
+            }
+        } else if self.bands.len() > 8 {
+            self.bands.truncate(8);
+        }
+    }
+
+    fn reset_flat(&mut self) {
+        self.delay_ms = 0.0;
+        self.invert_phase = false;
+        self.bands = Self::default_8_bands();
     }
 }
 
@@ -315,6 +404,10 @@ struct SavedConfig {
     ada_input_target: AdaInputMonitorTarget,
     ada_input_gain_db: f32,
     dbx: Dbx286sConfig,
+    #[serde(default)]
+    rta_mic_source: RtaMicInputSource,
+    #[serde(default = "default_true")]
+    rta_mic_compensation: bool,
     eq_enabled: bool,
     speakers: [SpeakerEqProfile; 4],
 }
@@ -337,6 +430,8 @@ impl Default for SavedConfig {
             ada_input_target: AdaInputMonitorTarget::Muted,
             ada_input_gain_db: 0.0,
             dbx: Dbx286sConfig::default(),
+            rta_mic_source: RtaMicInputSource::Ada8000Xlr(0),
+            rta_mic_compensation: true,
             eq_enabled: false,
             speakers: [
                 SpeakerEqProfile::new("Avant Gauche (ADAT 9)"),
@@ -362,11 +457,12 @@ struct AutoCalEngine {
     total_bursts: usize,
     step_deadline: Option<Instant>,
     play_child: Option<Child>,
+    play_aux0_child: Option<Child>,
     rec_child: Option<Child>,
     accum_delay_ms: [Vec<f32>; 4],
     accum_polarity: [i32; 4],
     accum_rms_db: [Vec<f32>; 4],
-    accum_bands_db: [[Vec<f32>; 5]; 4],
+    accum_bands_db: [[Vec<f32>; 8]; 4],
     log_report: Vec<String>,
 }
 
@@ -380,6 +476,7 @@ impl Default for AutoCalEngine {
             total_bursts: 3,
             step_deadline: None,
             play_child: None,
+            play_aux0_child: None,
             rec_child: None,
             accum_delay_ms: Default::default(),
             accum_polarity: [0; 4],
@@ -402,9 +499,11 @@ struct RmeTotalMixApp {
     cal_level_db: f32,
     cal_fixed_freq_hz: f32,
     sweep_child: Option<Child>,
+    sweep_aux0_child: Option<Child>,
     sweep_active_until: Option<Instant>,
     autocal: AutoCalEngine,
     eq_dsp_child: Option<Child>,
+    carla_child: Option<Child>,
 
     show_full_26x26_window: bool,
     full_win_mode: FullWindowMode,
@@ -457,6 +556,9 @@ impl RmeTotalMixApp {
         );
 
         let mut cfg = Self::load_saved_state().unwrap_or_default();
+        for spk in &mut cfg.speakers {
+            spk.ensure_8_bands();
+        }
         if cfg.ui_scale < 0.8 || cfg.ui_scale > 2.0 || (cfg.ui_scale - 1.25).abs() < 0.01 {
             cfg.ui_scale = 1.10_f32;
         }
@@ -464,7 +566,13 @@ impl RmeTotalMixApp {
             cfg.master_db = -12.0;
         }
 
-        let presets = Self::load_or_init_presets();
+        let mut presets = Self::load_or_init_presets();
+        for p in &mut presets {
+            for spk in &mut p.config.speakers {
+                spk.ensure_8_bands();
+            }
+        }
+
         let available_mic_sources = Self::scan_pipewire_mic_sources();
         let target_hz = cfg.clock_rate.as_hz();
 
@@ -476,12 +584,14 @@ impl RmeTotalMixApp {
             show_adat1_in_dbx: false,
             cal_target: CalibrationTarget::AllActiveSpeakers,
             cal_duration_sec: 6.0,
-            cal_level_db: -20.0,
+            cal_level_db: -12.0,
             cal_fixed_freq_hz: 1000.0,
             sweep_child: None,
+            sweep_aux0_child: None,
             sweep_active_until: None,
             autocal: AutoCalEngine::default(),
             eq_dsp_child: None,
+            carla_child: None,
             show_full_26x26_window: false,
             full_win_mode: FullWindowMode::SubmixConsole3Rows,
             full_win_bank: ChannelBankFilter::Adat2Ada8000,
@@ -697,6 +807,38 @@ impl RmeTotalMixApp {
         sources
     }
 
+    /// Cherche si les vrais plugins C LADSPA (swh-plugins : sc4m_1916.so et gate_1410.so)
+    /// sont installés sur ce système NixOS / Linux
+    fn detect_ladspa_swh_plugins() -> Option<(String, String)> {
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(env_path) = env::var("LADSPA_PATH") {
+            for p in env_path.split(':') {
+                if !p.is_empty() {
+                    search_dirs.push(PathBuf::from(p));
+                }
+            }
+        }
+        search_dirs.push(PathBuf::from("/run/current-system/sw/lib/ladspa"));
+        if let Ok(home) = env::var("HOME") {
+            search_dirs.push(PathBuf::from(&home).join(".nix-profile/lib/ladspa"));
+            search_dirs.push(PathBuf::from(&home).join(".ladspa"));
+        }
+        search_dirs.push(PathBuf::from("/usr/lib/ladspa"));
+        search_dirs.push(PathBuf::from("/usr/lib64/ladspa"));
+
+        for dir in search_dirs {
+            let gate_so = dir.join("gate_1410.so");
+            let sc4m_so = dir.join("sc4m_1916.so");
+            if gate_so.exists() && sc4m_so.exists() {
+                return Some((
+                    gate_so.to_string_lossy().to_string(),
+                    sc4m_so.to_string_lossy().to_string(),
+                ));
+            }
+        }
+        None
+    }
+
     fn ensure_rme_pro_audio_profile() -> Option<String> {
         if let Ok(out) = Command::new("pactl").args(["list", "short", "cards"]).output() {
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -728,6 +870,26 @@ impl RmeTotalMixApp {
             }
         }
         None
+    }
+
+    fn ensure_rme_pipewire_sinks_unmuted(&self) {
+        for sink in [
+            "alsa_output.pci-0000_05_00.0.pro-output-0",
+            "rme9652_71_sink",
+        ] {
+            let _ = Command::new("pactl")
+                .args(["set-sink-mute", sink, "0"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if self.cfg.master_db <= -12.0 {
+                let _ = Command::new("pactl")
+                    .args(["set-sink-volume", sink, "100%"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
     }
 
     fn init_pipewire_runtime(&mut self, headless_apply_only: bool) {
@@ -762,12 +924,12 @@ impl RmeTotalMixApp {
 
         let playback_props = if let Some(ref target) = rme_sink {
             format!(
-                r#"{{"node.name": "rme9652_71_playback", "target.object": "{}", "audio.rate": {}, "audio.channels": 8, "audio.position": [ "AUX8", "AUX9", "AUX10", "AUX11", "AUX12", "AUX13", "AUX14", "AUX15" ], "stream.dont-remix": true, "node.passive": true}}"#,
+                r#"{{"node.name": "rme9652_71_playback", "target.object": "{}", "audio.rate": {}, "audio.channels": 8, "audio.position": [ "AUX8", "AUX9", "AUX10", "AUX11", "AUX12", "AUX13", "AUX14", "AUX15" ], "stream.dont-remix": true}}"#,
                 target, rate_num
             )
         } else {
             format!(
-                r#"{{"node.name": "rme9652_71_playback", "audio.rate": {}, "audio.channels": 8, "audio.position": [ "AUX8", "AUX9", "AUX10", "AUX11", "AUX12", "AUX13", "AUX14", "AUX15" ], "stream.dont-remix": true, "node.passive": true}}"#,
+                r#"{{"node.name": "rme9652_71_playback", "audio.rate": {}, "audio.channels": 8, "audio.position": [ "AUX8", "AUX9", "AUX10", "AUX11", "AUX12", "AUX13", "AUX14", "AUX15" ], "stream.dont-remix": true}}"#,
                 rate_num
             )
         };
@@ -785,6 +947,23 @@ impl RmeTotalMixApp {
         {
             self.loopback_child = Some(child);
             self.pw_virtual_rate_hz = rate_num;
+
+            if let Some(target_sink) = rme_sink.clone() {
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(250));
+                    for aux in 8..=15 {
+                        let out_port = format!("rme9652_71_playback:output_AUX{}", aux);
+                        let in_port = format!("{}:playback_AUX{}", target_sink, aux);
+                        let _ = Command::new("pw-link")
+                            .args([out_port.as_str(), in_port.as_str()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                });
+            }
+
+            self.ensure_rme_pipewire_sinks_unmuted();
             println!(
                 "[DEBUG] Sink virtuel 7.1 'rme9652_71_sink' démarré à {} Hz vers {:?}",
                 rate_num, rme_sink
@@ -793,16 +972,12 @@ impl RmeTotalMixApp {
     }
 
     fn set_as_default_system_sink(&mut self) {
+        self.ensure_rme_pipewire_sinks_unmuted();
         let target_sink = if self.cfg.eq_enabled {
             "rme9652_calibrated_eq_sink"
         } else {
             "rme9652_71_sink"
         };
-        if self.cfg.master_db <= -15.0 {
-            let _ = Command::new("pactl")
-                .args(["set-sink-volume", target_sink, "100%"])
-                .status();
-        }
         let status = Command::new("pactl")
             .args(["set-default-sink", target_sink])
             .status();
@@ -837,6 +1012,7 @@ impl RmeTotalMixApp {
             self.cfg.master_db = -20.0;
             self.apply_routing_matrix(true);
         }
+        self.ensure_rme_pipewire_sinks_unmuted();
         let _ = Command::new("speaker-test")
             .args(["-D", "pulse", "-c", "2", "-t", "pink", "-l", "1"])
             .stdout(Stdio::null())
@@ -847,8 +1023,6 @@ impl RmeTotalMixApp {
                 .to_string();
     }
 
-    /// Détecte automatiquement sur quelle(s) prise(s) XLR de l'ADA8000 (ADAT 2 : In 9..16)
-    /// ton micro RE20 envoie du signal en lisant les crêtes du FPGA RME
     fn auto_detect_active_ada8000_xlr(&mut self) {
         self.poll_peaks();
         let mut found_any = false;
@@ -867,22 +1041,266 @@ impl RmeTotalMixApp {
             }
         }
         if !found_any {
-            // Par défaut si tu ne parlais pas au moment du clic, active les 8 prises XLR de l'ADA8000 !
             self.cfg.dbx.ada8000_xlr_enabled = [true; 8];
             self.status_msg =
-                "Aucun pic fort instantané : les 8 prises XLR de l'ADA8000 (In 9..16) ont été activées sur le dbx 286s !"
+                "Aucun pic fort instantané : les 8 prises XLR de l'ADA8000 (In 9..16) ont été activées !"
                     .to_string();
         } else {
             self.status_msg =
-                "Prise(s) XLR active(s) sur l'ADA8000 détectée(s) et routée(s) vers le dbx 286s !"
+                "Prise(s) XLR active(s) sur l'ADA8000 détectée(s) et routée(s) !"
                     .to_string();
         }
         self.cfg.dbx.enabled = true;
         self.restart_dbx286s_dsp();
     }
 
+    fn auto_detect_rta_measurement_mic(&mut self) {
+        self.poll_peaks();
+        let mut best_ch: Option<RtaMicInputSource> = None;
+        let mut best_db = -60.0_f32;
+
+        for ch in 0..8 {
+            let db = Self::peak_to_db(self.peaks.input_peaks[8 + ch]);
+            if db > best_db {
+                best_db = db;
+                best_ch = Some(RtaMicInputSource::Ada8000Xlr(ch));
+            }
+        }
+        for ch in 0..8 {
+            let db = Self::peak_to_db(self.peaks.input_peaks[ch]);
+            if db > best_db {
+                best_db = db;
+                best_ch = Some(RtaMicInputSource::Adat1Xlr(ch));
+            }
+        }
+
+        if let Some(found) = best_ch {
+            self.cfg.rta_mic_source = found;
+            self.save_state();
+            let msg = format!(
+                "Micro de mesure dbx RTA-M détecté sur : {} (Niveau pic : {:.1} dB)",
+                found.label(),
+                best_db
+            );
+            println!("[DEBUG] [RTA-M] {}", msg);
+            self.status_msg = msg;
+        } else {
+            self.status_msg =
+                "Tapote doucement ton micro dbx RTA-M (vérifie que le +48V est activé) et reclique sur Auto-détecter !"
+                    .to_string();
+        }
+    }
+
+    /// Lance l'interface Carla (avec le fichier de rack ~/.config/rme9652-totalmix/fabfilter_re20.carxp s'il existe)
+    /// et relie automatiquement les prises XLR cochées -> Carla (FabFilter) -> Micro Virtuel Discord
+    fn launch_carla_fabfilter_rack(&mut self) {
+        let Some(conf_dir) = Self::config_dir() else { return };
+        let carxp_path = conf_dir.join("fabfilter_re20.carxp");
+
+        let mut cmd = Command::new("carla");
+        if carxp_path.exists() {
+            cmd.arg(&carxp_path);
+        }
+
+        match cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            Ok(child) => {
+                self.carla_child = Some(child);
+                self.cfg.dbx.backend = VocalDspBackend::CarlaFabFilterRack;
+                self.cfg.dbx.enabled = true;
+                self.restart_dbx286s_dsp();
+                self.status_msg = format!(
+                    "Carla ouvert ! Ajoute tes FabFilter (Pro-G -> Pro-Q3 -> Pro-C2 -> Pro-DS) et sauvegarde sous {:?}",
+                    carxp_path
+                );
+                println!("[DEBUG] [CARLA] Hôte Carla lancé pour les plugins FabFilter.");
+            }
+            Err(e) => {
+                self.status_msg = format!(
+                    "Impossible de lancer 'carla' ({}). Ajoute pkgs.carla et pkgs.yabridge dans NixOS !",
+                    e
+                );
+                eprintln!("[ERREUR] Échec lancement carla : {}", e);
+            }
+        }
+    }
+
+    /// Exporte les 8 bandes d'EQ de l'enceinte sélectionnée au format standard REW / EqualizerAPO (.txt)
+    /// directement lisible ou recopiable dans FabFilter Pro-Q 3
+    fn export_eq_for_fabfilter_proq3(&mut self) {
+        let Some(conf_dir) = Self::config_dir() else { return };
+        let spk = &self.cfg.speakers[self.selected_speaker_idx];
+        let safe_name = spk
+            .name
+            .replace(' ', "_")
+            .replace('(', "")
+            .replace(')', "");
+        let out_path = conf_dir.join(format!("FabFilter_ProQ3_{}.txt", safe_name));
+
+        let mut txt = String::new();
+        txt.push_str(&format!(
+            "# Calibration RME 9652 (dbx RTA-M) — Enceinte : {}\n",
+            spk.name
+        ));
+        txt.push_str(&format!(
+            "# Delay: {:.2} ms | Invert Phase: {}\n",
+            spk.delay_ms, spk.invert_phase
+        ));
+        txt.push_str("Preamp: 0.0 dB\n");
+        for (i, b) in spk.bands.iter().enumerate() {
+            txt.push_str(&format!(
+                "Filter {}: {} PK Fc {:.1} Hz Gain {:+.2} dB Q {:.2}\n",
+                i + 1,
+                if b.enabled { "ON" } else { "OFF" },
+                b.freq_hz,
+                b.gain_db,
+                b.q
+            ));
+        }
+
+        if fs::write(&out_path, txt).is_ok() {
+            self.import_path_input = out_path.to_string_lossy().to_string();
+            self.status_msg = format!(
+                "Profil EQ 8 bandes exporté pour FabFilter Pro-Q 3 / REW dans : {:?}",
+                out_path
+            );
+            println!(
+                "[DEBUG] [EXPORT PRO-Q3] Fichier écrit dans {:?}",
+                out_path
+            );
+        }
+    }
+
+    fn spawn_guaranteed_rme_calibration_playback(
+        &self,
+        wav_path: &PathBuf,
+    ) -> (Option<Child>, Option<Child>) {
+        self.ensure_rme_pipewire_sinks_unmuted();
+        let wav_str = wav_path.to_string_lossy().to_string();
+
+        let direct_aux8 = Command::new("pw-play")
+            .args([
+                "--target",
+                "alsa_output.pci-0000_05_00.0.pro-output-0",
+                "--channel-map=AUX8,AUX9",
+                &wav_str,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .ok();
+
+        let virtual_71 = Command::new("pw-play")
+            .args(["--target", "rme9652_71_sink", &wav_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok();
+
+        (direct_aux8, virtual_71)
+    }
+
+    fn spawn_rta_mic_recorder(&self, sample_rate: u32, wav_rec_path: &PathBuf) -> Option<Child> {
+        let rec_str = wav_rec_path.to_string_lossy().to_string();
+        let rate_str = sample_rate.to_string();
+
+        match self.cfg.rta_mic_source {
+            RtaMicInputSource::Ada8000Xlr(ch) => {
+                let aux_map = format!("--channel-map=AUX{}", 8 + ch);
+                println!(
+                    "[DEBUG] [RTA-M] Capture pw-record sur RME ADA8000 XLR {} ({})",
+                    ch + 1,
+                    aux_map
+                );
+                Command::new("pw-record")
+                    .args([
+                        "--target",
+                        "alsa_input.pci-0000_05_00.0.pro-input-0",
+                        &aux_map,
+                        "--rate",
+                        &rate_str,
+                        "--channels",
+                        "1",
+                        "--format",
+                        "s16",
+                        &rec_str,
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .ok()
+            }
+            RtaMicInputSource::Adat1Xlr(ch) => {
+                let aux_map = format!("--channel-map=AUX{}", ch);
+                println!(
+                    "[DEBUG] [RTA-M] Capture pw-record sur RME ADAT 1 Canal {} ({})",
+                    ch + 1,
+                    aux_map
+                );
+                Command::new("pw-record")
+                    .args([
+                        "--target",
+                        "alsa_input.pci-0000_05_00.0.pro-input-0",
+                        &aux_map,
+                        "--rate",
+                        &rate_str,
+                        "--channels",
+                        "1",
+                        "--format",
+                        "s16",
+                        &rec_str,
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .ok()
+            }
+            RtaMicInputSource::Ur22Input1 => {
+                println!(
+                    "[DEBUG] [RTA-M] Capture pw-record sur Steinberg UR22mkII Input 1 (Line2)"
+                );
+                Command::new("pw-record")
+                    .args([
+                        "--target",
+                        "alsa_input.usb-Yamaha_Corporation_Steinberg_UR22mkII-00.HiFi__Line2__source",
+                        "--rate",
+                        &rate_str,
+                        "--channels",
+                        "1",
+                        "--format",
+                        "s16",
+                        &rec_str,
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .ok()
+            }
+            RtaMicInputSource::Ur22Input2 => {
+                println!(
+                    "[DEBUG] [RTA-M] Capture pw-record sur Steinberg UR22mkII Input 2 (Line3)"
+                );
+                Command::new("pw-record")
+                    .args([
+                        "--target",
+                        "alsa_input.usb-Yamaha_Corporation_Steinberg_UR22mkII-00.HiFi__Line3__source",
+                        "--rate",
+                        &rate_str,
+                        "--channels",
+                        "1",
+                        "--format",
+                        "s16",
+                        &rec_str,
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .ok()
+            }
+        }
+    }
+
     // =========================================================================
-    // ALGORITHME D'AUTO-CALIBRATION ACOUSTIQUE MULTI-SALVES (3 SALVES / ENCEINTE)
+    // ALGORITHME D'AUTO-CALIBRATION ACOUSTIQUE MULTI-SALVES (8 BANDES + DBX RTA-M)
     // =========================================================================
     fn start_multi_burst_auto_calibration(&mut self, all_four_speakers: bool) {
         self.stop_calibration_signal();
@@ -894,8 +1312,9 @@ impl RmeTotalMixApp {
         };
 
         println!(
-            "\n[DEBUG] [AUTO-CAL] === DÉMARRAGE AUTO-CALIBRATION MULTI-SALVES ({} enceinte(s) x 3 salves) ===",
-            queue.len()
+            "\n[DEBUG] [AUTO-CAL] === DÉMARRAGE AUTO-CALIBRATION MULTI-SALVES ({} enceinte(s) x 3 salves | Micro : {}) ===",
+            queue.len(),
+            self.cfg.rta_mic_source.label()
         );
 
         self.autocal = AutoCalEngine {
@@ -906,6 +1325,7 @@ impl RmeTotalMixApp {
             total_bursts: 3,
             step_deadline: None,
             play_child: None,
+            play_aux0_child: None,
             rec_child: None,
             accum_delay_ms: Default::default(),
             accum_polarity: [0; 4],
@@ -931,7 +1351,7 @@ impl RmeTotalMixApp {
         let burst_num = self.autocal.current_burst + 1;
         let spk_name = self.cfg.speakers[spk_idx].name.clone();
         let sample_rate = self.cfg.clock_rate.as_hz();
-        let burst_duration_sec = 2.0_f32;
+        let burst_duration_sec = 2.2_f32;
 
         self.cal_target = match spk_idx {
             0 => CalibrationTarget::FrontLeftAdat9,
@@ -949,56 +1369,28 @@ impl RmeTotalMixApp {
             &wav_play_path,
             sample_rate,
             burst_duration_sec,
-            self.cal_level_db.clamp(-35.0, -12.0),
+            self.cal_level_db.clamp(-35.0, -3.0),
             burst_num,
         );
 
-        let mic_src = if self.cfg.dbx.enabled {
-            "dbx286s_virtual_mic".to_string()
-        } else if !self.cfg.dbx.target_source.is_empty() {
-            self.cfg.dbx.target_source.clone()
-        } else {
-            "@DEFAULT_SOURCE@".to_string()
-        };
-
         println!(
-            "[DEBUG] [AUTO-CAL] Enceinte '{}' -> Lancement Salve {}/{} (Capture via: {})",
-            spk_name, burst_num, self.autocal.total_bursts, mic_src
+            "[DEBUG] [AUTO-CAL] Enceinte '{}' -> Salve {}/{} (Micro dbx RTA-M sur : {})",
+            spk_name,
+            burst_num,
+            self.autocal.total_bursts,
+            self.cfg.rta_mic_source.label()
         );
 
-        let rec_child = Command::new("pw-record")
-            .args([
-                "--target",
-                &mic_src,
-                "--rate",
-                &sample_rate.to_string(),
-                "--channels",
-                "1",
-                "--format",
-                "s16",
-                &wav_rec_path.to_string_lossy(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        self.autocal.rec_child = self.spawn_rta_mic_recorder(sample_rate, &wav_rec_path);
+        let (p1, p2) = self.spawn_guaranteed_rme_calibration_playback(&wav_play_path);
+        self.autocal.play_child = p1;
+        self.autocal.play_aux0_child = p2;
 
-        let play_child = Command::new("pw-play")
-            .args([
-                "--target",
-                "rme9652_71_sink",
-                &wav_play_path.to_string_lossy(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-
-        self.autocal.rec_child = rec_child.ok();
-        self.autocal.play_child = play_child.ok();
         self.autocal.step_deadline =
             Some(Instant::now() + Duration::from_secs_f32(burst_duration_sec + 0.35));
 
         self.status_msg = format!(
-            "🎯 Auto-Calibration : {} — Salve {}/{} en cours d'analyse...",
+            "🎯 Auto-Calibration (dbx RTA-M) : {} — Salve {}/{} en cours...",
             spk_name, burst_num, self.autocal.total_bursts
         );
     }
@@ -1070,13 +1462,13 @@ impl RmeTotalMixApp {
                     * f1
                     * (t_sweep / ln_ratio)
                     * (((t / t_sweep) * ln_ratio).exp() - 1.0);
-                let mut sig = phase_sweep.sin() as f32 * 0.70;
+                let mut sig = phase_sweep.sin() as f32 * 0.68;
 
                 if burst_num >= 2 {
                     let mut multi = 0.0_f32;
                     for freq in AUTOCAL_FREQS.iter().copied() {
                         let ph = 2.0 * std::f64::consts::PI * f64::from(freq) * t;
-                        multi += ph.sin() as f32 * 0.06;
+                        multi += ph.sin() as f32 * 0.04;
                     }
                     sig += multi;
                 }
@@ -1146,23 +1538,27 @@ impl RmeTotalMixApp {
         let rms_db = 20.0 * (rms.max(1e-5)).log10();
         self.autocal.accum_rms_db[spk_idx].push(rms_db);
 
-        // Utilise .copied() pour éviter tout problème d'entité HTML (¢ -> ¢) lors du copier-coller !
-        let mut band_energies_db = [0.0_f32; 5];
+        let mut band_energies_db = [0.0_f32; 8];
         for (b_idx, freq_target_hz) in AUTOCAL_FREQS.iter().copied().enumerate() {
             let mut e_sum = 0.0_f64;
-            for mult in [0.89_f32, 1.0_f32, 1.12_f32] {
+            for mult in [0.91_f32, 1.0_f32, 1.09_f32] {
                 let f = (freq_target_hz * mult).clamp(20.0, (sample_rate as f32) * 0.45);
                 e_sum += Self::goertzel_magnitude(sw_slice, f, sample_rate);
             }
             let avg_mag = (e_sum / 3.0).max(1e-7) as f32;
             let pink_tilt_comp_db = 10.0 * (freq_target_hz / 1000.0).log10();
-            let band_db = 20.0 * avg_mag.log10() + pink_tilt_comp_db;
+            let rtam_comp = if self.cfg.rta_mic_compensation {
+                DBX_RTAM_CAPSULE_OFFSET_DB[b_idx]
+            } else {
+                0.0
+            };
+            let band_db = 20.0 * avg_mag.log10() + pink_tilt_comp_db - rtam_comp;
             band_energies_db[b_idx] = band_db;
             self.autocal.accum_bands_db[spk_idx][b_idx].push(band_db);
         }
 
         println!(
-            "[DEBUG] [AUTO-CAL] Salve mesurée sur '{}' -> RMS={:.1} dB | Délai={:.2} ms | Bandes=[80Hz:{:.1}, 250Hz:{:.1}, 1kHz:{:.1}, 3.5kHz:{:.1}, 10kHz:{:.1}]",
+            "[DEBUG] [AUTO-CAL] Salve mesurée (dbx RTA-M) sur '{}' -> RMS={:.1} dB | Délai={:.2} ms | 8 Bandes=[63Hz:{:.1}, 125Hz:{:.1}, 250Hz:{:.1}, 500Hz:{:.1}, 1k:{:.1}, 2.5k:{:.1}, 6.3k:{:.1}, 12.5k:{:.1}]",
             self.cfg.speakers[spk_idx].name,
             rms_db,
             acoustic_delay_ms,
@@ -1170,7 +1566,10 @@ impl RmeTotalMixApp {
             band_energies_db[1],
             band_energies_db[2],
             band_energies_db[3],
-            band_energies_db[4]
+            band_energies_db[4],
+            band_energies_db[5],
+            band_energies_db[6],
+            band_energies_db[7]
         );
     }
 
@@ -1212,24 +1611,25 @@ impl RmeTotalMixApp {
             }
         }
 
-        let target_curve_offset = [1.5_f32, 0.0, 0.0, -0.5, -1.5];
+        let target_curve_offset = [1.8_f32, 1.0, 0.0, 0.0, 0.0, -0.3, -1.0, -1.8];
 
         for spk_idx in self.autocal.speakers_queue.iter().copied() {
-            let mut mean_bands = [0.0_f32; 5];
-            for b in 0..5 {
+            let mut mean_bands = [0.0_f32; 8];
+            for b in 0..8 {
                 let vals = &self.autocal.accum_bands_db[spk_idx][b];
                 if !vals.is_empty() {
                     mean_bands[b] = vals.iter().sum::<f32>() / (vals.len() as f32);
                 }
             }
 
-            let ref_1khz = mean_bands[2];
+            let ref_1khz = mean_bands[4];
             let spk = &mut self.cfg.speakers[spk_idx];
+            spk.ensure_8_bands();
 
             spk.delay_ms = (max_delay - avg_delays[spk_idx]).clamp(0.0, 30.0);
             spk.invert_phase = self.autocal.accum_polarity[spk_idx] < 0;
 
-            for b in 0..5 {
+            for b in 0..8 {
                 let measured_rel = mean_bands[b] - ref_1khz;
                 let desired_rel = target_curve_offset[b];
                 let raw_corr = (desired_rel - measured_rel) * 0.75;
@@ -1238,11 +1638,11 @@ impl RmeTotalMixApp {
                 spk.bands[b].enabled = true;
                 spk.bands[b].freq_hz = AUTOCAL_FREQS[b];
                 spk.bands[b].gain_db = (safe_gain * 10.0).round() / 10.0;
-                spk.bands[b].q = if safe_gain < -2.0 { 2.2 } else { 1.1 };
+                spk.bands[b].q = if safe_gain < -2.0 { 2.2 } else { 1.2 };
             }
 
             let summary = format!(
-                "✔ {} : Délai={:.2} ms | Phase={} | EQ=[80Hz:{:+.1}dB, 250Hz:{:+.1}dB, 1kHz:{:+.1}dB, 3.5kHz:{:+.1}dB, 10kHz:{:+.1}dB]",
+                "✔ {} : Délai={:.2} ms | Phase={} | EQ 8 Bandes=[63:{:+.1}, 125:{:+.1}, 250:{:+.1}, 500:{:+.1}, 1k:{:+.1}, 2.5k:{:+.1}, 6.3k:{:+.1}, 12.5k:{:+.1} dB]",
                 spk.name,
                 spk.delay_ms,
                 if spk.invert_phase { "180°" } else { "0°" },
@@ -1250,7 +1650,10 @@ impl RmeTotalMixApp {
                 spk.bands[1].gain_db,
                 spk.bands[2].gain_db,
                 spk.bands[3].gain_db,
-                spk.bands[4].gain_db
+                spk.bands[4].gain_db,
+                spk.bands[5].gain_db,
+                spk.bands[6].gain_db,
+                spk.bands[7].gain_db
             );
             println!("[DEBUG] [AUTO-CAL] {}", summary);
             self.autocal.log_report.push(summary);
@@ -1260,7 +1663,8 @@ impl RmeTotalMixApp {
         self.save_state();
         self.restart_output_eq_dsp();
         self.status_msg =
-            "✅ Auto-Calibration Multi-Salves terminée et appliquée au DSP de sortie !".to_string();
+            "✅ Auto-Calibration 8 Bandes (dbx RTA-M) terminée et appliquée au DSP de sortie !"
+                .to_string();
     }
 
     fn poll_autocal_step(&mut self) {
@@ -1273,6 +1677,10 @@ impl RmeTotalMixApp {
         }
 
         if let Some(mut c) = self.autocal.play_child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(mut c) = self.autocal.play_aux0_child.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -1305,7 +1713,7 @@ impl RmeTotalMixApp {
             let _ = child.wait();
         }
         if !self.cfg.eq_enabled {
-            println!("[DEBUG] DSP d'égalisation des sorties désactivé.");
+            println!("[DEBUG] DSP d'égalisation 8 bandes des sorties désactivé.");
             self.save_state();
             return;
         }
@@ -1314,7 +1722,36 @@ impl RmeTotalMixApp {
         let conf_path = conf_dir.join("speakers-eq-filter-chain.conf");
         let rate_num = self.cfg.clock_rate.as_hz();
 
+        self.cfg.speakers[self.selected_speaker_idx].ensure_8_bands();
         let b = &self.cfg.speakers[self.selected_speaker_idx].bands;
+
+        let mut nodes_str = String::new();
+        let mut links_str = String::new();
+
+        for i in 0..8 {
+            let gain = if b[i].enabled { b[i].gain_db } else { 0.0 };
+            nodes_str.push_str(&format!(
+                r#"                    {{
+                        type    = builtin
+                        name    = eq_b{idx}
+                        label   = bq_peaking
+                        control = {{ "Freq" = {freq:.1} "Q" = {q:.2} "Gain" = {gain:.2} }}
+                    }}
+"#,
+                idx = i + 1,
+                freq = b[i].freq_hz,
+                q = b[i].q,
+                gain = gain
+            ));
+            if i < 7 {
+                links_str.push_str(&format!(
+                    r#"                    {{ output = "eq_b{}:Out" input = "eq_b{}:In" }}
+"#,
+                    i + 1,
+                    i + 2
+                ));
+            }
+        }
 
         let filter_conf = format!(
             r#"context.properties = {{
@@ -1339,81 +1776,33 @@ context.modules = [
     {{
         name = libpipewire-module-filter-chain
         args = {{
-            node.description = "RME 9652 Calibrated EQ Output"
-            media.name       = "RME 9652 Room EQ"
+            node.description = "RME 9652 Calibrated 8-Band EQ Output"
+            media.name       = "RME 9652 Room EQ 8-Band"
             filter.graph = {{
                 nodes = [
-                    {{
-                        type    = builtin
-                        name    = eq_b1
-                        label   = bq_peaking
-                        control = {{ "Freq" = {f0:.1} "Q" = {q0:.2} "Gain" = {g0:.2} }}
-                    }}
-                    {{
-                        type    = builtin
-                        name    = eq_b2
-                        label   = bq_peaking
-                        control = {{ "Freq" = {f1:.1} "Q" = {q1:.2} "Gain" = {g1:.2} }}
-                    }}
-                    {{
-                        type    = builtin
-                        name    = eq_b3
-                        label   = bq_peaking
-                        control = {{ "Freq" = {f2:.1} "Q" = {q2:.2} "Gain" = {g2:.2} }}
-                    }}
-                    {{
-                        type    = builtin
-                        name    = eq_b4
-                        label   = bq_peaking
-                        control = {{ "Freq" = {f3:.1} "Q" = {q3:.2} "Gain" = {g3:.2} }}
-                    }}
-                    {{
-                        type    = builtin
-                        name    = eq_b5
-                        label   = bq_peaking
-                        control = {{ "Freq" = {f4:.1} "Q" = {q4:.2} "Gain" = {g4:.2} }}
-                    }}
-                ]
+{nodes_str}                ]
                 links = [
-                    {{ output = "eq_b1:Out" input = "eq_b2:In" }}
-                    {{ output = "eq_b2:Out" input = "eq_b3:In" }}
-                    {{ output = "eq_b3:Out" input = "eq_b4:In" }}
-                    {{ output = "eq_b4:Out" input = "eq_b5:In" }}
-                ]
+{links_str}                ]
             }}
             audio.rate     = {rate_num}
             audio.channels = 2
             audio.position = [ FL FR ]
             capture.props = {{
                 node.name        = "rme9652_calibrated_eq_sink"
-                node.description = "RME 9652 Calibrated EQ (Sortie Calibrée)"
+                node.description = "RME 9652 Calibrated EQ (Sortie Calibrée 8 Bandes)"
                 media.class      = "Audio/Sink"
             }}
             playback.props = {{
                 node.name     = "rme9652_calibrated_eq_playback"
                 target.object = "rme9652_71_sink"
-                node.passive  = true
             }}
         }}
     }}
 ]
 "#,
             rate_num = rate_num,
-            f0 = b[0].freq_hz,
-            q0 = b[0].q,
-            g0 = if b[0].enabled { b[0].gain_db } else { 0.0 },
-            f1 = b[1].freq_hz,
-            q1 = b[1].q,
-            g1 = if b[1].enabled { b[1].gain_db } else { 0.0 },
-            f2 = b[2].freq_hz,
-            q2 = b[2].q,
-            g2 = if b[2].enabled { b[2].gain_db } else { 0.0 },
-            f3 = b[3].freq_hz,
-            q3 = b[3].q,
-            g3 = if b[3].enabled { b[3].gain_db } else { 0.0 },
-            f4 = b[4].freq_hz,
-            q4 = b[4].q,
-            g4 = if b[4].enabled { b[4].gain_db } else { 0.0 },
+            nodes_str = nodes_str,
+            links_str = links_str
         );
 
         if fs::write(&conf_path, &filter_conf).is_ok() {
@@ -1425,7 +1814,7 @@ context.modules = [
             {
                 self.eq_dsp_child = Some(child);
                 println!(
-                    "[DEBUG] DSP d'égalisation de sortie 'rme9652_calibrated_eq_sink' actif à {} Hz.",
+                    "[DEBUG] DSP d'égalisation 8 bandes 'rme9652_calibrated_eq_sink' actif à {} Hz.",
                     rate_num
                 );
             }
@@ -1439,7 +1828,7 @@ context.modules = [
         let sample_rate = self.cfg.clock_rate.as_hz();
         let duration = self.cal_duration_sec.clamp(2.0, 20.0);
         let total_frames = (sample_rate as f32 * duration) as usize;
-        let amp = 10.0_f32.powf(self.cal_level_db.clamp(-45.0, -6.0) / 20.0);
+        let amp = 10.0_f32.powf(self.cal_level_db.clamp(-40.0, -3.0) / 20.0);
 
         let wav_path = PathBuf::from("/tmp/rme9652_calibration_sweep.wav");
         let Ok(mut file) = fs::File::create(&wav_path) else {
@@ -1504,42 +1893,24 @@ context.modules = [
         let _ = file.write_all(&buf);
         self.apply_calibration_solo_routing();
 
-        let child = Command::new("pw-play")
-            .args([
-                "--target",
-                "rme9652_71_sink",
-                &wav_path.to_string_lossy(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .or_else(|_| {
-                Command::new("paplay")
-                    .args([
-                        "--device=rme9652_71_sink",
-                        &wav_path.to_string_lossy(),
-                    ])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            });
-
-        if let Ok(c) = child {
-            self.sweep_child = Some(c);
+        let (c1, c2) = self.spawn_guaranteed_rme_calibration_playback(&wav_path);
+        if c1.is_some() || c2.is_some() {
+            self.sweep_child = c1;
+            self.sweep_aux0_child = c2;
             self.sweep_active_until =
                 Some(Instant::now() + Duration::from_secs_f32(duration + 0.3));
             println!(
-                "[DEBUG] Signal de calibration démarré (log_sweep={}, durée={}s, niveau={} dB, cible={:?})",
+                "[DEBUG] Signal de calibration envoyé aux sorties RME (log_sweep={}, durée={}s, niveau={} dB, cible={:?})",
                 is_log_sweep, duration, self.cal_level_db, self.cal_target
             );
             self.status_msg = if is_log_sweep {
                 format!(
-                    "🔊 Sweep 20 Hz -> 20 000 Hz en cours ({:.0}s à {:.1} dB) sur {:?}...",
+                    "🔊 Sweep 20 Hz -> 20 000 Hz en lecture directe sur la RME ({:.0}s à {:.1} dB, cible {:?})...",
                     duration, self.cal_level_db, self.cal_target
                 )
             } else {
                 format!(
-                    "🔊 Tonalité fixe {:.0} Hz en cours ({:.0}s à {:.1} dB) sur {:?}...",
+                    "🔊 Tonalité fixe {:.0} Hz en lecture directe sur la RME ({:.0}s à {:.1} dB, cible {:?})...",
                     self.cal_fixed_freq_hz, duration, self.cal_level_db, self.cal_target
                 )
             };
@@ -1547,23 +1918,30 @@ context.modules = [
     }
 
     fn apply_calibration_solo_routing(&mut self) {
-        if self.cal_target == CalibrationTarget::AllActiveSpeakers {
-            self.apply_routing_matrix(false);
-            return;
-        }
-
         self.clear_ada8000_outputs();
         let db_front = self.cfg.master_db + self.cfg.front_trim_db;
         let db_rear = self.cfg.master_db + self.cfg.rear_trim_db;
 
         match self.cal_target {
-            CalibrationTarget::AllActiveSpeakers => {}
+            CalibrationTarget::AllActiveSpeakers => {
+                self.set_matrix_point_db(PB_9_FL, OUT_ADAT9_AVG, db_front);
+                self.set_matrix_point_db(PB_10_FR, OUT_ADAT10_AVD, db_front);
+                self.set_matrix_point_db(PB_9_FL, OUT_ADAT13_ARG, db_rear);
+                self.set_matrix_point_db(PB_10_FR, OUT_ADAT14_ARD, db_rear);
+
+                self.set_matrix_point_db(PB_1_L, OUT_ADAT9_AVG, db_front);
+                self.set_matrix_point_db(PB_2_R, OUT_ADAT10_AVD, db_front);
+                self.set_matrix_point_db(PB_1_L, OUT_ADAT13_ARG, db_rear);
+                self.set_matrix_point_db(PB_2_R, OUT_ADAT14_ARD, db_rear);
+            }
             CalibrationTarget::FrontLeftAdat9 => {
                 self.set_matrix_point_db(PB_9_FL, OUT_ADAT9_AVG, db_front);
                 self.set_matrix_point_db(PB_1_L, OUT_ADAT9_AVG, db_front);
             }
             CalibrationTarget::FrontRightAdat10 => {
+                self.set_matrix_point_db(PB_9_FL, OUT_ADAT10_AVD, db_front);
                 self.set_matrix_point_db(PB_10_FR, OUT_ADAT10_AVD, db_front);
+                self.set_matrix_point_db(PB_1_L, OUT_ADAT10_AVD, db_front);
                 self.set_matrix_point_db(PB_2_R, OUT_ADAT10_AVD, db_front);
             }
             CalibrationTarget::RearLeftAdat13 => {
@@ -1571,7 +1949,9 @@ context.modules = [
                 self.set_matrix_point_db(PB_1_L, OUT_ADAT13_ARG, db_rear);
             }
             CalibrationTarget::RearRightAdat14 => {
+                self.set_matrix_point_db(PB_9_FL, OUT_ADAT14_ARD, db_rear);
                 self.set_matrix_point_db(PB_10_FR, OUT_ADAT14_ARD, db_rear);
+                self.set_matrix_point_db(PB_1_L, OUT_ADAT14_ARD, db_rear);
                 self.set_matrix_point_db(PB_2_R, OUT_ADAT14_ARD, db_rear);
             }
         }
@@ -1582,7 +1962,15 @@ context.modules = [
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Some(mut child) = self.sweep_aux0_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         if let Some(mut child) = self.autocal.play_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(mut child) = self.autocal.play_aux0_child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -1600,18 +1988,20 @@ context.modules = [
         }
     }
 
-    /// MULTI-ENTRÉES + MONO/STÉRÉO DBX 286S :
-    /// 1) Lance le DSP dbx 286s en MONO (1ch), MONO CENTRÉ (2ch FL+FR) ou STÉRÉO (2ch FL/FR)
-    /// 2) Relie automatiquement via `pw-link` TOUTES les prises XLR cochées simultanément
-    ///    (RME ADA8000 `capture_AUX8..15`, RME ADAT 1 `capture_AUX0..7`, Steinberg UR22mkII `Line2/Line3`)
+    /// MOTEUR DSP VOCAL (3 MODES SANS RÉINVENTER LA ROUE) :
+    /// 1) Mode `CarlaFabFilterRack` : Crée un micro virtuel neutre et câble automatiquement
+    ///    `XLR cochés -> Carla (FabFilter VST3 via yabridge) -> Micro Virtuel Discord`.
+    /// 2) Mode `LadspaRealPlugins` : Charge les vrais plugins C LADSPA `gate_1410.so` (Expander/Gate)
+    ///    et `sc4m_1916.so` (Compresseur RMS OverEasy Soft-Knee) dans `pipewire-filter-chain`.
+    /// 3) Mode `BuiltinBiquadsOnly` : Filtres biquads PipeWire internes de secours.
     fn restart_dbx286s_dsp(&mut self) {
         if let Some(mut child) = self.dbx_child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
         if !self.cfg.dbx.enabled {
-            self.status_msg = "Tranche vocale dbx 286s désactivée.".to_string();
-            println!("[DEBUG] [DBX] Processeur dbx 286s arrêté.");
+            self.status_msg = "Processeur vocal RE20 désactivé.".to_string();
+            println!("[DEBUG] [VOCAL DSP] Processeur vocal arrêté.");
             self.save_state();
             return;
         }
@@ -1630,40 +2020,127 @@ context.modules = [
         let mud_cut_db = -(self.cfg.dbx.enhancer_lf_detail * 0.6);
         let deess_cut_db = -(self.cfg.dbx.deesser_amount * 1.2);
         let hf_shelf_db = self.cfg.dbx.enhancer_hf_detail * 1.1;
-        let makeup_db = self.cfg.dbx.preamp_gain_db + (self.cfg.dbx.comp_drive * 0.6);
+        let makeup_db = self.cfg.dbx.preamp_gain_db + (self.cfg.dbx.comp_drive * 0.5);
 
         let (channels_num, pos_array) = match self.cfg.dbx.stereo_mode {
             DbxStereoMode::MonoSingleCh => (1, "[ MONO ]"),
             DbxStereoMode::MonoDualCentered | DbxStereoMode::StereoTwoXlr => (2, "[ FL FR ]"),
         };
 
-        let filter_conf = format!(
-            r#"context.properties = {{
-    log.level = 0
-    default.clock.rate = {rate_num}
-}}
+        // Vérifie si les vrais plugins C LADSPA (gate_1410 + sc4m_1916) sont disponibles
+        let ladspa_paths = if self.cfg.dbx.backend == VocalDspBackend::LadspaRealPlugins {
+            Self::detect_ladspa_swh_plugins()
+        } else {
+            None
+        };
 
-context.spa-libs = {{
-    audio.convert.* = audioconvert/libspa-audioconvert
-    support.*       = support/libspa-support
-}}
-
-context.modules = [
-    {{ name = libpipewire-module-rt
-      args = {{ nice.level = -11 }}
-      flags = [ ifexists nofail ]
-    }}
-    {{ name = libpipewire-module-protocol-native }}
-    {{ name = libpipewire-module-client-node }}
-    {{ name = libpipewire-module-client-device }}
-    {{ name = libpipewire-module-adapter }}
-    {{
-        name = libpipewire-module-filter-chain
-        args = {{
-            node.description = "dbx 286s Processed Mic"
-            media.name       = "dbx 286s Voice Processor"
-            filter.graph = {{
-                nodes = [
+        let graph_section = if self.cfg.dbx.backend == VocalDspBackend::CarlaFabFilterRack {
+            // En mode Carla / FabFilter, le micro virtuel est un pont pur (0.0 dB) qui reçoit la sortie de Carla !
+            r#"                nodes = [
+                    {
+                        type    = builtin
+                        name    = passthrough_eq
+                        label   = bq_peaking
+                        control = { "Freq" = 1000.0 "Q" = 1.0 "Gain" = 0.0 }
+                    }
+                ]"#
+            .to_string()
+        } else if let Some((gate_so, sc4m_so)) = ladspa_paths {
+            // Vrais plugins C LADSPA (Steve Harris gate_1410 + sc4m_1916) + Biquads
+            let comp_thresh = -10.0 - (self.cfg.dbx.comp_drive * 2.2);
+            let comp_ratio = 1.5 + (self.cfg.dbx.comp_density * 0.55);
+            println!(
+                "[DEBUG] [LADSPA] Chargement des vrais plugins C : {} et {}",
+                gate_so, sc4m_so
+            );
+            format!(
+                r#"                nodes = [
+                    {{
+                        type    = builtin
+                        name    = dbx_hp
+                        label   = bq_highpass
+                        control = {{ "Freq" = {hp_freq:.1} "Q" = 0.707 "Gain" = 0.0 }}
+                    }}
+                    {{
+                        type    = ladspa
+                        name    = dbx_real_gate
+                        plugin  = "{gate_so}"
+                        label   = "gate"
+                        control = {{
+                            "Threshold (dB)" = {gate_thresh:.1}
+                            "Attack (ms)"    = 4.0
+                            "Hold (ms)"      = 90.0
+                            "Decay (ms)"     = 180.0
+                            "Range (dB)"     = -35.0
+                        }}
+                    }}
+                    {{
+                        type    = ladspa
+                        name    = dbx_real_comp
+                        plugin  = "{sc4m_so}"
+                        label   = "sc4m"
+                        control = {{
+                            "RMS/peak"             = 1.0
+                            "Attack time (ms)"     = 12.0
+                            "Release time (ms)"    = 140.0
+                            "Threshold level (dB)" = {comp_thresh:.1}
+                            "Ratio (1:n)"          = {comp_ratio:.2}
+                            "Knee radius (dB)"     = 8.5
+                            "Makeup gain (dB)"     = {makeup_db:.1}
+                        }}
+                    }}
+                    {{
+                        type    = builtin
+                        name    = dbx_lf_punch
+                        label   = bq_peaking
+                        control = {{ "Freq" = {lf_freq:.1} "Q" = {lf_q:.2} "Gain" = {lf_boost_db:.2} }}
+                    }}
+                    {{
+                        type    = builtin
+                        name    = dbx_mud_cut
+                        label   = bq_peaking
+                        control = {{ "Freq" = 250.0 "Q" = 1.8 "Gain" = {mud_cut_db:.2} }}
+                    }}
+                    {{
+                        type    = builtin
+                        name    = dbx_deesser
+                        label   = bq_peaking
+                        control = {{ "Freq" = {deess_freq:.1} "Q" = 3.5 "Gain" = {deess_cut_db:.2} }}
+                    }}
+                    {{
+                        type    = builtin
+                        name    = dbx_hf_detail
+                        label   = bq_highshelf
+                        control = {{ "Freq" = 7500.0 "Q" = 0.707 "Gain" = {hf_shelf_db:.2} }}
+                    }}
+                ]
+                links = [
+                    {{ output = "dbx_hp:Out"                        input = "dbx_real_gate:Input" }}
+                    {{ output = "dbx_real_gate:Output"              input = "dbx_real_comp:Input" }}
+                    {{ output = "dbx_real_comp:Output"              input = "dbx_lf_punch:In" }}
+                    {{ output = "dbx_lf_punch:Out"                  input = "dbx_mud_cut:In" }}
+                    {{ output = "dbx_mud_cut:Out"                   input = "dbx_deesser:In" }}
+                    {{ output = "dbx_deesser:Out"                   input = "dbx_hf_detail:In" }}
+                ]"#,
+                hp_freq = hp_freq,
+                gate_so = gate_so,
+                gate_thresh = self.cfg.dbx.gate_threshold_db,
+                sc4m_so = sc4m_so,
+                comp_thresh = comp_thresh,
+                comp_ratio = comp_ratio,
+                makeup_db = makeup_db.clamp(0.0, 24.0),
+                lf_freq = lf_freq,
+                lf_q = lf_q,
+                lf_boost_db = lf_boost_db,
+                mud_cut_db = mud_cut_db,
+                deess_freq = self.cfg.dbx.deesser_freq_hz,
+                deess_cut_db = deess_cut_db,
+                hf_shelf_db = hf_shelf_db,
+            )
+        } else {
+            // Fallback Biquads natifs PipeWire
+            format!(
+                r#"                nodes = [
                     {{
                         type    = builtin
                         name    = dbx_hp
@@ -1700,7 +2177,45 @@ context.modules = [
                     {{ output = "dbx_lf_punch:Out" input = "dbx_mud_cut:In" }}
                     {{ output = "dbx_mud_cut:Out"  input = "dbx_deesser:In" }}
                     {{ output = "dbx_deesser:Out"  input = "dbx_hf_detail:In" }}
-                ]
+                ]"#,
+                hp_freq = hp_freq,
+                lf_freq = lf_freq,
+                lf_q = lf_q,
+                lf_boost_db = lf_boost_db,
+                mud_cut_db = mud_cut_db,
+                deess_freq = self.cfg.dbx.deesser_freq_hz,
+                deess_cut_db = deess_cut_db,
+                hf_shelf_db = hf_shelf_db + (makeup_db * 0.2),
+            )
+        };
+
+        let filter_conf = format!(
+            r#"context.properties = {{
+    log.level = 0
+    default.clock.rate = {rate_num}
+}}
+
+context.spa-libs = {{
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}}
+
+context.modules = [
+    {{ name = libpipewire-module-rt
+      args = {{ nice.level = -11 }}
+      flags = [ ifexists nofail ]
+    }}
+    {{ name = libpipewire-module-protocol-native }}
+    {{ name = libpipewire-module-client-node }}
+    {{ name = libpipewire-module-client-device }}
+    {{ name = libpipewire-module-adapter }}
+    {{
+        name = libpipewire-module-filter-chain
+        args = {{
+            node.description = "dbx 286s Processed Mic"
+            media.name       = "dbx 286s Voice Processor"
+            filter.graph = {{
+{graph_section}
             }}
             audio.rate     = {rate_num}
             audio.channels = {channels_num}
@@ -1724,20 +2239,10 @@ context.modules = [
             rate_num = rate_num,
             channels_num = channels_num,
             pos_array = pos_array,
-            hp_freq = hp_freq,
-            lf_freq = lf_freq,
-            lf_q = lf_q,
-            lf_boost_db = lf_boost_db,
-            mud_cut_db = mud_cut_db,
-            deess_freq = self.cfg.dbx.deesser_freq_hz,
-            deess_cut_db = deess_cut_db,
-            hf_shelf_db = hf_shelf_db + (makeup_db * 0.2),
+            graph_section = graph_section,
         );
 
-        // Construit la liste de tous les ports matériels XLR cochés à relier simultanément
         let mut selected_ports: Vec<String> = Vec::new();
-
-        // 1. Les 8 prises XLR de la Behringer ADA8000 (RME ADAT 2 : AUX8..AUX15)
         for ch in 0..8 {
             if self.cfg.dbx.ada8000_xlr_enabled[ch] {
                 selected_ports.push(format!(
@@ -1746,7 +2251,6 @@ context.modules = [
                 ));
             }
         }
-        // 2. Les 8 canaux RME ADAT 1 (AUX0..AUX7)
         for ch in 0..8 {
             if self.cfg.dbx.adat1_xlr_enabled[ch] {
                 selected_ports.push(format!(
@@ -1755,7 +2259,6 @@ context.modules = [
                 ));
             }
         }
-        // 3. Les 2 prises XLR de la Steinberg UR22mkII
         if self.cfg.dbx.ur22_xlr1_enabled {
             selected_ports.push(
                 "alsa_input.usb-Yamaha_Corporation_Steinberg_UR22mkII-00.HiFi__Line2__source:capture_MONO"
@@ -1771,6 +2274,8 @@ context.modules = [
 
         let stereo_mode = self.cfg.dbx.stereo_mode;
         let monitor_to_rme = self.cfg.dbx.monitor_to_rme_speakers;
+        let backend_mode = self.cfg.dbx.backend;
+        let carla_prefix = self.cfg.dbx.carla_node_prefix.trim().to_string();
 
         if fs::write(&conf_path, &filter_conf).is_ok() {
             if let Ok(child) = Command::new("pipewire")
@@ -1781,56 +2286,108 @@ context.modules = [
             {
                 self.dbx_child = Some(child);
                 println!(
-                    "[DEBUG] [DBX] DSP démarré (Mode={:?}, {} entrée(s) XLR cochée(s) : {:?})",
+                    "[DEBUG] [VOCAL DSP] Démarré (Backend={:?}, Mode={:?}, {} entrée(s) XLR : {:?})",
+                    backend_mode,
                     stereo_mode,
                     selected_ports.len(),
                     selected_ports
                 );
 
-                // Relie en arrière-plan (après 200ms et 500ms) toutes les entrées XLR sélectionnées vers le dbx 286s
                 let ports_clone = selected_ports.clone();
                 thread::spawn(move || {
-                    for delay_ms in [220_u64, 550_u64] {
+                    for delay_ms in [220_u64, 600_u64] {
                         thread::sleep(Duration::from_millis(delay_ms));
-                        for (idx, src_port) in ports_clone.iter().enumerate() {
-                            match stereo_mode {
-                                DbxStereoMode::MonoSingleCh => {
-                                    let _ = Command::new("pw-link")
-                                        .args([src_port.as_str(), "dbx286s_capture_input:input_MONO"])
-                                        .stdout(Stdio::null())
-                                        .stderr(Stdio::null())
-                                        .status();
-                                }
-                                DbxStereoMode::MonoDualCentered => {
-                                    // Envoie chaque prise XLR cochée à la fois sur Gauche (FL) et Droite (FR)
-                                    let _ = Command::new("pw-link")
-                                        .args([src_port.as_str(), "dbx286s_capture_input:input_FL"])
-                                        .stdout(Stdio::null())
-                                        .stderr(Stdio::null())
-                                        .status();
-                                    let _ = Command::new("pw-link")
-                                        .args([src_port.as_str(), "dbx286s_capture_input:input_FR"])
-                                        .stdout(Stdio::null())
-                                        .stderr(Stdio::null())
-                                        .status();
-                                }
-                                DbxStereoMode::StereoTwoXlr => {
-                                    // 1ère prise XLR -> Gauche (FL), 2ème prise XLR -> Droite (FR)
-                                    let dst_port = if idx % 2 == 0 {
-                                        "dbx286s_capture_input:input_FL"
-                                    } else {
-                                        "dbx286s_capture_input:input_FR"
+
+                        if backend_mode == VocalDspBackend::CarlaFabFilterRack {
+                            // MODE CARLA / FABFILTER :
+                            // 1) Relie les prises XLR cochées aux entrées de Carla (audio-in1 / audio-in2 ou input_1 / input_2)
+                            for (idx, src_port) in ports_clone.iter().enumerate() {
+                                for in_suffix in ["audio-in1", "audio-in2", "input_1", "input_2", "in-left", "in-right"] {
+                                    let should_link = match stereo_mode {
+                                        DbxStereoMode::MonoSingleCh | DbxStereoMode::MonoDualCentered => true,
+                                        DbxStereoMode::StereoTwoXlr => {
+                                            if idx % 2 == 0 {
+                                                in_suffix.ends_with('1') || in_suffix.ends_with("left")
+                                            } else {
+                                                in_suffix.ends_with('2') || in_suffix.ends_with("right")
+                                            }
+                                        }
                                     };
-                                    let _ = Command::new("pw-link")
-                                        .args([src_port.as_str(), dst_port])
-                                        .stdout(Stdio::null())
-                                        .stderr(Stdio::null())
-                                        .status();
+                                    if should_link {
+                                        let carla_in = format!("{}:{}", carla_prefix, in_suffix);
+                                        let _ = Command::new("pw-link")
+                                            .args([src_port.as_str(), carla_in.as_str()])
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null())
+                                            .status();
+                                    }
+                                }
+                            }
+                            // 2) Relie les sorties de Carla (audio-out1 / audio-out2) vers notre micro virtuel Discord/OBS
+                            for (out_suffix, dst_port) in [
+                                ("audio-out1", "dbx286s_capture_input:input_FL"),
+                                ("audio-out2", "dbx286s_capture_input:input_FR"),
+                                ("audio-out1", "dbx286s_capture_input:input_MONO"),
+                                ("output_1", "dbx286s_capture_input:input_FL"),
+                                ("output_2", "dbx286s_capture_input:input_FR"),
+                                ("out-left", "dbx286s_capture_input:input_FL"),
+                                ("out-right", "dbx286s_capture_input:input_FR"),
+                            ] {
+                                let carla_out = format!("{}:{}", carla_prefix, out_suffix);
+                                let _ = Command::new("pw-link")
+                                    .args([carla_out.as_str(), dst_port])
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status();
+                            }
+                        } else {
+                            // MODE LADSPA / BUILTIN DIRECT :
+                            for (idx, src_port) in ports_clone.iter().enumerate() {
+                                match stereo_mode {
+                                    DbxStereoMode::MonoSingleCh => {
+                                        let _ = Command::new("pw-link")
+                                            .args([
+                                                src_port.as_str(),
+                                                "dbx286s_capture_input:input_MONO",
+                                            ])
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null())
+                                            .status();
+                                    }
+                                    DbxStereoMode::MonoDualCentered => {
+                                        let _ = Command::new("pw-link")
+                                            .args([
+                                                src_port.as_str(),
+                                                "dbx286s_capture_input:input_FL",
+                                            ])
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null())
+                                            .status();
+                                        let _ = Command::new("pw-link")
+                                            .args([
+                                                src_port.as_str(),
+                                                "dbx286s_capture_input:input_FR",
+                                            ])
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null())
+                                            .status();
+                                    }
+                                    DbxStereoMode::StereoTwoXlr => {
+                                        let dst_port = if idx % 2 == 0 {
+                                            "dbx286s_capture_input:input_FL"
+                                        } else {
+                                            "dbx286s_capture_input:input_FR"
+                                        };
+                                        let _ = Command::new("pw-link")
+                                            .args([src_port.as_str(), dst_port])
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null())
+                                            .status();
+                                    }
                                 }
                             }
                         }
 
-                        // Si l'utilisateur a coché "Écouter ma voix dbx 286s sur la RME"
                         if monitor_to_rme {
                             match stereo_mode {
                                 DbxStereoMode::MonoSingleCh => {
@@ -1875,9 +2432,9 @@ context.modules = [
                 });
 
                 self.status_msg = format!(
-                    "dbx 286s actif ({} prise(s) XLR connectée(s), Mode {:?}) !",
-                    selected_ports.len(),
-                    stereo_mode
+                    "DSP Vocal actif (Moteur {:?}, {} prise(s) XLR connectée(s)) !",
+                    backend_mode,
+                    selected_ports.len()
                 );
             }
         }
@@ -1938,9 +2495,10 @@ context.modules = [
         }
         if let Ok(out) = Command::new("pw-link").args(["-l"]).output() {
             let txt = String::from_utf8_lossy(&out.stdout);
-            println!("--- LIENS PW-LINK ACTIFS (dbx286s / rme9652) ---");
+            println!("--- LIENS PW-LINK ACTIFS (dbx286s / Carla / rme9652) ---");
             for line in txt.lines() {
                 if line.contains("dbx286s")
+                    || line.contains("Carla")
                     || line.contains("rme9652")
                     || line.contains("AUX")
                     || line.contains("UR22")
@@ -1962,11 +2520,12 @@ context.modules = [
 
         let (spk_name, band_idx) = {
             let spk = &mut self.cfg.speakers[self.selected_speaker_idx];
+            spk.ensure_8_bands();
             let mut count = 0;
 
             for line in content.lines() {
                 let trimmed = line.trim();
-                if trimmed.starts_with("Filter") && trimmed.contains("Fc") && count < 5 {
+                if trimmed.starts_with("Filter") && trimmed.contains("Fc") && count < 8 {
                     let parts: Vec<&str> = trimmed.split_whitespace().collect();
                     for i in 0..parts.len() {
                         if parts[i] == "Fc" && i + 1 < parts.len() {
@@ -2060,7 +2619,6 @@ context.modules = [
                 audio.rate        = {rate_num}
                 audio.position    = [ AUX8 AUX9 AUX10 AUX11 AUX12 AUX13 AUX14 AUX15 ]
                 stream.dont-remix = true
-                node.passive      = true
             }}
         }}
     }}
@@ -2224,7 +2782,6 @@ context.modules = [
 
         match self.cfg.mode {
             RoutingMode::Mono1Xlr => {
-                // Mode MONO (1 prise XLR ou 2) : somme Gauche + Droite (-3 dB) envoyée sur ADAT 9 (et ADAT 10)
                 let db_mono = db_front - 3.0;
                 self.set_matrix_point_db(PB_9_FL, OUT_ADAT9_AVG, db_mono);
                 self.set_matrix_point_db(PB_10_FR, OUT_ADAT9_AVG, db_mono);
@@ -3049,6 +3606,9 @@ impl Drop for RmeTotalMixApp {
         if let Some(mut child) = self.sweep_child.take() {
             let _ = child.kill();
         }
+        if let Some(mut child) = self.sweep_aux0_child.take() {
+            let _ = child.kill();
+        }
         if let Some(mut child) = self.eq_dsp_child.take() {
             let _ = child.kill();
         }
@@ -3166,10 +3726,6 @@ impl eframe::App for RmeTotalMixApp {
                     .fill(egui::Color32::from_rgb(40, 75, 115));
                     if ui.add(win_btn).clicked() {
                         self.show_full_26x26_window = !self.show_full_26x26_window;
-                        println!(
-                            "[DEBUG] Fenêtre secondaire TotalMix 26x26 : {}",
-                            self.show_full_26x26_window
-                        );
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3243,12 +3799,12 @@ impl eframe::App for RmeTotalMixApp {
                         ),
                         (
                             ActiveTab::Dbx286sProcessor,
-                            "🎙  2. MICRO RE20 & TRANCHE DBX 286S (MULTI-XLR)",
+                            "🎙  2. MICRO RE20 : FABFILTER (CARLA) & LADSPA",
                             egui::Color32::from_rgb(145, 75, 35),
                         ),
                         (
                             ActiveTab::SpeakerCalibrationEq,
-                            "📐  3. AUTO-CALIBRATION MULTI-SALVES & EQ",
+                            "📐  3. CALIBRATION (DBX RTA-M) & EQ 8 BANDES",
                             egui::Color32::from_rgb(45, 125, 85),
                         ),
                     ] {
@@ -3303,6 +3859,9 @@ impl eframe::App for RmeTotalMixApp {
                         if let Some(preset) = self.presets.get(self.selected_preset_idx).cloned() {
                             println!("[DEBUG] Chargement du preset '{}'", preset.name);
                             self.cfg = preset.config;
+                            for spk in &mut self.cfg.speakers {
+                                spk.ensure_8_bands();
+                            }
                             self.apply_clock_rate(self.cfg.clock_rate, true);
                             self.apply_routing_matrix(true);
                             self.status_msg = format!("Preset '{}' chargé !", preset.name);
@@ -3738,18 +4297,17 @@ impl eframe::App for RmeTotalMixApp {
                 }
 
                 // -----------------------------------------------------------------
-                // ONGLET 2 : MICRO RE20 & TRANCHE VOCALE DBX 286S (MULTI-XLR + MONO/STÉRÉO)
+                // ONGLET 2 : MICRO RE20 — PONT FABFILTER (CARLA) & VRAIS PLUGINS LADSPA
                 // -----------------------------------------------------------------
                 ActiveTab::Dbx286sProcessor => {
                     let mut dbx_commit = false;
 
-                    // Carte 1 : Activation, Mode MONO (1 XLR) / STÉRÉO (2 XLR) & Multi-Entrées simultanées
                     Self::styled_card_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             dbx_commit |= ui
                                 .checkbox(
                                     &mut self.cfg.dbx.enabled,
-                                    egui::RichText::new("🟢 Activer le processeur dbx 286s")
+                                    egui::RichText::new("🟢 Activer le Micro Virtuel & DSP Vocal")
                                         .strong()
                                         .size(15.5),
                                 )
@@ -3757,7 +4315,7 @@ impl eframe::App for RmeTotalMixApp {
 
                             ui.separator();
                             if ui
-                                .button("🎙 Définir dbx 286s comme Micro Système par défaut")
+                                .button("🎙 Définir comme Micro Système par défaut (Discord / OBS)")
                                 .clicked()
                             {
                                 self.set_dbx_as_default_system_mic();
@@ -3767,7 +4325,7 @@ impl eframe::App for RmeTotalMixApp {
                             dbx_commit |= ui
                                 .checkbox(
                                     &mut self.cfg.dbx.monitor_to_rme_speakers,
-                                    "🎧 Écouter ma voix dbx 286s sur la RME (Monitoring)",
+                                    "🎧 Écouter ma voix traitée sur la RME (Monitoring)",
                                 )
                                 .changed();
                         });
@@ -3776,7 +4334,106 @@ impl eframe::App for RmeTotalMixApp {
                         ui.separator();
                         ui.add_space(6.0);
 
-                        // Sélecteur MONO (1 prise XLR) vs STÉRÉO (2 prises XLR)
+                        // SÉLECTEUR DE VRAI MOTEUR DSP (CARLA FABFILTER vs LADSPA C vs BUILTIN)
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Moteur DSP (Plugins Réels) :")
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(140, 225, 255)),
+                            );
+                            dbx_commit |= ui
+                                .selectable_value(
+                                    &mut self.cfg.dbx.backend,
+                                    VocalDspBackend::CarlaFabFilterRack,
+                                    "🎛 Rack Carla / FabFilter VST3 (Pro-Q3, Pro-C2, Pro-DS, Pro-G via Yabridge)",
+                                )
+                                .changed();
+                            dbx_commit |= ui
+                                .selectable_value(
+                                    &mut self.cfg.dbx.backend,
+                                    VocalDspBackend::LadspaRealPlugins,
+                                    "🔌 Vrais Plugins C LADSPA (sc4m_1916 Comp + gate_1410)",
+                                )
+                                .changed();
+                            dbx_commit |= ui
+                                .selectable_value(
+                                    &mut self.cfg.dbx.backend,
+                                    VocalDspBackend::BuiltinBiquadsOnly,
+                                    "⚡ Biquads PipeWire (Secours)",
+                                )
+                                .changed();
+                        });
+
+                        if self.cfg.dbx.backend == VocalDspBackend::CarlaFabFilterRack {
+                            ui.add_space(6.0);
+                            egui::Frame::none()
+                                .fill(egui::Color32::from_rgb(35, 50, 72))
+                                .rounding(5.0_f32)
+                                .inner_margin(10.0_f32)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let carla_btn = egui::Button::new(
+                                            egui::RichText::new(
+                                                "🎛 Lancer / Ouvrir Carla (Rack FabFilter RE20)",
+                                            )
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(50, 115, 180));
+                                        if ui.add(carla_btn).clicked() {
+                                            self.launch_carla_fabfilter_rack();
+                                        }
+
+                                        if ui
+                                            .button("🔗 Recâbler mes XLR -> Carla (FabFilter) -> Micro Discord")
+                                            .clicked()
+                                        {
+                                            self.cfg.dbx.enabled = true;
+                                            self.restart_dbx286s_dsp();
+                                        }
+
+                                        ui.separator();
+                                        ui.label("Nom nœud PipeWire Carla :");
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.cfg.dbx.carla_node_prefix,
+                                                )
+                                                .desired_width(90.0),
+                                            )
+                                            .lost_focus()
+                                        {
+                                            dbx_commit = true;
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(200, 225, 255),
+                                        "Chaîne FabFilter RE20 conseillée dans Carla : 1. Pro-G (Gate -48dB) -> 2. Pro-Q 3 (+5.5dB @ 65Hz, -3.5dB dyn @ 245Hz) -> 3. Pro-C 2 (Mode Vocal, Soft Knee) -> 4. Pro-DS (Split-Band 5.2-11kHz) -> 5. Pro-MB (Bande 20-160Hz).",
+                                    );
+                                });
+                        } else if self.cfg.dbx.backend == VocalDspBackend::LadspaRealPlugins {
+                            ui.add_space(4.0);
+                            if let Some((g_path, c_path)) = Self::detect_ladspa_swh_plugins() {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(90, 230, 130),
+                                    format!(
+                                        "✔ Vrais plugins LADSPA détectés et actifs : {} & {}",
+                                        g_path, c_path
+                                    ),
+                                );
+                            } else {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 195, 90),
+                                    "ℹ Plugins LADSPA swh-plugins non trouvés dans LADSPA_PATH (fallback biquads actif). Ajoute pkgs.ladspaPlugins dans NixOS ou passe sur le mode Rack Carla / FabFilter VST3 !",
+                                );
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new("Mode de Sortie & Câblage XLR :").strong(),
@@ -3808,11 +4465,10 @@ impl eframe::App for RmeTotalMixApp {
                         ui.separator();
                         ui.add_space(6.0);
 
-                        // Sélection Multi-Entrées simultanées : Behringer ADA8000 (RME ADAT 2 : XLR 1..8)
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(
-                                    "Prises XLR Actives sur le dbx 286s (Cumulables en même temps) :",
+                                    "Prises XLR Actives (Cumulables en même temps vers Carla / LADSPA) :",
                                 )
                                 .strong()
                                 .color(egui::Color32::from_rgb(245, 185, 95)),
@@ -3835,7 +4491,6 @@ impl eframe::App for RmeTotalMixApp {
 
                         ui.add_space(6.0);
 
-                        // Grille des 8 prises XLR de la Behringer ADA8000 avec témoin de niveau FPGA en direct !
                         egui::Grid::new("ada8000_xlr_multi_grid")
                             .num_columns(4)
                             .spacing([18.0, 8.0])
@@ -3879,7 +4534,6 @@ impl eframe::App for RmeTotalMixApp {
 
                         ui.add_space(6.0);
 
-                        // Prises XLR de la Steinberg UR22mkII + Option ADAT 1 (cumulables avec l'ADA8000 !)
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("Autres entrées cumulables :").strong());
                             dbx_commit |= ui
@@ -3914,162 +4568,172 @@ impl eframe::App for RmeTotalMixApp {
                                 }
                             });
                         }
-
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
-                        // Préréglages rapides Electro-Voice RE20
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Préréglages Electro-Voice RE20 :").strong(),
-                            );
-                            let btn_velvet = egui::Button::new(
-                                egui::RichText::new(
-                                    "🌙 RE20 : Radio Nocturne (Voix de Velours / Graves 65 Hz)",
-                                )
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(95, 55, 135));
-                            if ui.add(btn_velvet).clicked() {
-                                self.apply_re20_velvet_night_preset();
-                            }
-
-                            let btn_us = egui::Button::new(
-                                egui::RichText::new(
-                                    "🎙 RE20 : Podcast Broadcast US (Grave & Articulé)",
-                                )
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(45, 95, 135));
-                            if ui.add(btn_us).clicked() {
-                                self.apply_re20_broadcast_us_preset();
-                            }
-                        });
                     });
 
                     ui.add_space(10.0);
 
-                    Self::styled_card_frame().show(ui, |ui| {
-                        egui::Grid::new("dbx_grid")
-                            .num_columns(2)
-                            .spacing([28.0, 14.0])
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new("1. PREAMP & COUPE-BAS :").strong());
-                                ui.horizontal(|ui| {
-                                    let r = ui.add(
-                                        egui::Slider::new(
-                                            &mut self.cfg.dbx.preamp_gain_db,
-                                            -12.0..=24.0,
-                                        )
-                                        .text("Gain (dB)"),
-                                    );
-                                    dbx_commit |= r.drag_stopped() || r.lost_focus();
-                                    dbx_commit |= ui
-                                        .checkbox(
-                                            &mut self.cfg.dbx.highpass_80hz,
-                                            "Coupe-bas 80 Hz (décocher pour garder l'infra-grave RE20)",
-                                        )
-                                        .changed();
-                                });
-                                ui.end_row();
-
+                    // Curseurs LADSPA / Biquads (affichés si on n'est pas en mode Rack Carla Externe)
+                    if self.cfg.dbx.backend != VocalDspBackend::CarlaFabFilterRack {
+                        Self::styled_card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("2. COMPRESSOR (OverEasy) :").strong(),
-                                );
-                                ui.horizontal(|ui| {
-                                    let r1 = ui.add(
-                                        egui::Slider::new(&mut self.cfg.dbx.comp_drive, 0.0..=10.0)
-                                            .text("Drive (Densité voix)"),
-                                    );
-                                    let r2 = ui.add(
-                                        egui::Slider::new(
-                                            &mut self.cfg.dbx.comp_density,
-                                            0.0..=10.0,
-                                        )
-                                        .text("Density"),
-                                    );
-                                    dbx_commit |= r1.drag_stopped() || r2.drag_stopped();
-                                });
-                                ui.end_row();
-
-                                ui.label(
-                                    egui::RichText::new("3. DE-ESSER (Adoucissement Sifflantes) :")
+                                    egui::RichText::new("Préréglages Electro-Voice RE20 (LADSPA sc4m + gate) :")
                                         .strong(),
                                 );
-                                ui.horizontal(|ui| {
-                                    let r1 = ui.add(
-                                        egui::Slider::new(
-                                            &mut self.cfg.dbx.deesser_freq_hz,
-                                            800.0..=10000.0,
-                                        )
-                                        .text("Fréquence (Hz)"),
-                                    );
-                                    let r2 = ui.add(
-                                        egui::Slider::new(
-                                            &mut self.cfg.dbx.deesser_amount,
-                                            0.0..=10.0,
-                                        )
-                                        .text("Reduction"),
-                                    );
-                                    dbx_commit |= r1.drag_stopped() || r2.drag_stopped();
-                                });
-                                ui.end_row();
+                                let btn_velvet = egui::Button::new(
+                                    egui::RichText::new(
+                                        "🌙 RE20 : Radio Nocturne (Voix de Velours / Graves 65 Hz)",
+                                    )
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(95, 55, 135));
+                                if ui.add(btn_velvet).clicked() {
+                                    self.apply_re20_velvet_night_preset();
+                                }
 
-                                ui.label(
-                                    egui::RichText::new("4. ENHANCER (Graves Radio & Air) :")
-                                        .strong(),
-                                );
-                                ui.horizontal(|ui| {
-                                    let r1 = ui.add(
-                                        egui::Slider::new(
-                                            &mut self.cfg.dbx.enhancer_lf_detail,
-                                            0.0..=10.0,
-                                        )
-                                        .text("LF Detail (+Coffre / -250Hz)"),
-                                    );
-                                    let r2 = ui.add(
-                                        egui::Slider::new(
-                                            &mut self.cfg.dbx.enhancer_hf_detail,
-                                            0.0..=10.0,
-                                        )
-                                        .text("HF Detail (Air)"),
-                                    );
-                                    dbx_commit |= r1.drag_stopped() || r2.drag_stopped();
-                                    dbx_commit |= ui
-                                        .checkbox(
-                                            &mut self.cfg.dbx.deep_bass_65hz,
-                                            "🔥 Grave Abyssal 65 Hz (spécial RE20)",
-                                        )
-                                        .changed();
-                                });
-                                ui.end_row();
-
-                                ui.label(
-                                    egui::RichText::new("5. EXPANDER / GATE (Silence) :").strong(),
-                                );
-                                ui.horizontal(|ui| {
-                                    let r1 = ui.add(
-                                        egui::Slider::new(
-                                            &mut self.cfg.dbx.gate_threshold_db,
-                                            -60.0..=-10.0,
-                                        )
-                                        .text("Threshold (dB)"),
-                                    );
-                                    let r2 = ui.add(
-                                        egui::Slider::new(
-                                            &mut self.cfg.dbx.gate_ratio,
-                                            1.0..=10.0,
-                                        )
-                                        .text("Ratio"),
-                                    );
-                                    dbx_commit |= r1.drag_stopped() || r2.drag_stopped();
-                                });
-                                ui.end_row();
+                                let btn_us = egui::Button::new(
+                                    egui::RichText::new(
+                                        "🎙 RE20 : Podcast Broadcast US (Grave & Articulé)",
+                                    )
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(45, 95, 135));
+                                if ui.add(btn_us).clicked() {
+                                    self.apply_re20_broadcast_us_preset();
+                                }
                             });
-                    });
+
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            egui::Grid::new("dbx_grid")
+                                .num_columns(2)
+                                .spacing([28.0, 14.0])
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("1. PREAMP & COUPE-BAS :").strong(),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        let r = ui.add(
+                                            egui::Slider::new(
+                                                &mut self.cfg.dbx.preamp_gain_db,
+                                                -12.0..=24.0,
+                                            )
+                                            .text("Gain (dB)"),
+                                        );
+                                        dbx_commit |= r.drag_stopped() || r.lost_focus();
+                                        dbx_commit |= ui
+                                            .checkbox(
+                                                &mut self.cfg.dbx.highpass_80hz,
+                                                "Coupe-bas 80 Hz (décocher pour garder l'infra-grave RE20)",
+                                            )
+                                            .changed();
+                                    });
+                                    ui.end_row();
+
+                                    ui.label(
+                                        egui::RichText::new("2. COMPRESSOR (LADSPA sc4m_1916) :")
+                                            .strong(),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        let r1 = ui.add(
+                                            egui::Slider::new(
+                                                &mut self.cfg.dbx.comp_drive,
+                                                0.0..=10.0,
+                                            )
+                                            .text("Drive / Seuil"),
+                                        );
+                                        let r2 = ui.add(
+                                            egui::Slider::new(
+                                                &mut self.cfg.dbx.comp_density,
+                                                0.0..=10.0,
+                                            )
+                                            .text("Ratio / Density"),
+                                        );
+                                        dbx_commit |= r1.drag_stopped() || r2.drag_stopped();
+                                    });
+                                    ui.end_row();
+
+                                    ui.label(
+                                        egui::RichText::new("3. DE-ESSER (Adoucissement Sifflantes) :")
+                                            .strong(),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        let r1 = ui.add(
+                                            egui::Slider::new(
+                                                &mut self.cfg.dbx.deesser_freq_hz,
+                                                800.0..=10000.0,
+                                            )
+                                            .text("Fréquence (Hz)"),
+                                        );
+                                        let r2 = ui.add(
+                                            egui::Slider::new(
+                                                &mut self.cfg.dbx.deesser_amount,
+                                                0.0..=10.0,
+                                            )
+                                            .text("Reduction"),
+                                        );
+                                        dbx_commit |= r1.drag_stopped() || r2.drag_stopped();
+                                    });
+                                    ui.end_row();
+
+                                    ui.label(
+                                        egui::RichText::new("4. ENHANCER (Graves Radio & Air) :")
+                                            .strong(),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        let r1 = ui.add(
+                                            egui::Slider::new(
+                                                &mut self.cfg.dbx.enhancer_lf_detail,
+                                                0.0..=10.0,
+                                            )
+                                            .text("LF Detail (+Coffre / -250Hz)"),
+                                        );
+                                        let r2 = ui.add(
+                                            egui::Slider::new(
+                                                &mut self.cfg.dbx.enhancer_hf_detail,
+                                                0.0..=10.0,
+                                            )
+                                            .text("HF Detail (Air)"),
+                                        );
+                                        dbx_commit |= r1.drag_stopped() || r2.drag_stopped();
+                                        dbx_commit |= ui
+                                            .checkbox(
+                                                &mut self.cfg.dbx.deep_bass_65hz,
+                                                "🔥 Grave Abyssal 65 Hz (spécial RE20)",
+                                            )
+                                            .changed();
+                                    });
+                                    ui.end_row();
+
+                                    ui.label(
+                                        egui::RichText::new("5. EXPANDER / GATE (LADSPA gate_1410) :")
+                                            .strong(),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        let r1 = ui.add(
+                                            egui::Slider::new(
+                                                &mut self.cfg.dbx.gate_threshold_db,
+                                                -60.0..=-10.0,
+                                            )
+                                            .text("Threshold (dB)"),
+                                        );
+                                        let r2 = ui.add(
+                                            egui::Slider::new(
+                                                &mut self.cfg.dbx.gate_ratio,
+                                                1.0..=10.0,
+                                            )
+                                            .text("Ratio"),
+                                        );
+                                        dbx_commit |= r1.drag_stopped() || r2.drag_stopped();
+                                    });
+                                    ui.end_row();
+                                });
+                        });
+                    }
 
                     if dbx_commit {
                         self.restart_dbx286s_dsp();
@@ -4077,28 +4741,150 @@ impl eframe::App for RmeTotalMixApp {
                 }
 
                 // -----------------------------------------------------------------
-                // ONGLET 3 : AUTO-CALIBRATION MULTI-SALVES & EQ SORTIES
+                // ONGLET 3 : MICRO DE MESURE DBX RTA-M, AUTO-CALIBRATION & EQ 8 BANDES
                 // -----------------------------------------------------------------
                 ActiveTab::SpeakerCalibrationEq => {
                     Self::styled_card_frame().show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(
-                                "🎯 Algorithme d'Auto-Calibration Acoustique en Plusieurs Salves (Micro -> Analyse Goertzel DFT -> EQ & Délais)",
+                                "🎯 1. Micro de Mesure dbx RTA-M & Auto-Calibration Acoustique Multi-Salves",
                             )
                             .strong()
                             .size(15.5)
                             .color(egui::Color32::from_rgb(130, 235, 165)),
                         );
                         ui.add_space(6.0);
-                        ui.label(
-                            "Place ton micro au point d'écoute. L'algorithme envoie 3 salves successives par enceinte (Impulsion Dirac + Sweeps 20Hz-20kHz + Multi-ton), analyse la réponse de ta pièce, aligne les délais (ms), vérifie la phase et calcule les 5 bandes d'EQ.",
-                        );
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("📏 Entrée du Micro de Mesure (dbx RTA-M +48V) :")
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(245, 195, 95)),
+                            );
+
+                            egui::ComboBox::from_id_salt("rta_mic_source_combo")
+                                .selected_text(self.cfg.rta_mic_source.label())
+                                .width(390.0)
+                                .show_ui(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("Behringer ADA8000 (ADAT 2 : In 9..16)")
+                                            .strong(),
+                                    );
+                                    for ch in 0..8 {
+                                        let src = RtaMicInputSource::Ada8000Xlr(ch);
+                                        let db = Self::peak_to_db(self.peaks.input_peaks[8 + ch]);
+                                        let txt = if db > -85.0 {
+                                            format!("{}  [{:.0} dB]", src.label(), db)
+                                        } else {
+                                            format!("{}  [-∞]", src.label())
+                                        };
+                                        if ui
+                                            .selectable_value(&mut self.cfg.rta_mic_source, src, txt)
+                                            .changed()
+                                        {
+                                            self.save_state();
+                                        }
+                                    }
+
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new("Steinberg UR22mkII (USB)").strong(),
+                                    );
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.cfg.rta_mic_source,
+                                            RtaMicInputSource::Ur22Input1,
+                                            RtaMicInputSource::Ur22Input1.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.save_state();
+                                    }
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.cfg.rta_mic_source,
+                                            RtaMicInputSource::Ur22Input2,
+                                            RtaMicInputSource::Ur22Input2.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.save_state();
+                                    }
+
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new("RME ADAT 1 (In 1..8)").strong(),
+                                    );
+                                    for ch in 0..8 {
+                                        let src = RtaMicInputSource::Adat1Xlr(ch);
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.cfg.rta_mic_source,
+                                                src,
+                                                src.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            self.save_state();
+                                        }
+                                    }
+                                });
+
+                            if ui
+                                .button("⚡ Auto-détecter la prise XLR du dbx RTA-M")
+                                .clicked()
+                            {
+                                self.auto_detect_rta_measurement_mic();
+                            }
+
+                            match self.cfg.rta_mic_source {
+                                RtaMicInputSource::Ada8000Xlr(ch) => {
+                                    let db = Self::peak_to_db(self.peaks.input_peaks[8 + ch]);
+                                    ui.colored_label(
+                                        if db > -50.0 {
+                                            egui::Color32::from_rgb(60, 235, 110)
+                                        } else {
+                                            egui::Color32::from_rgb(160, 165, 175)
+                                        },
+                                        if db <= -85.0 {
+                                            "Niveau RTA-M : -∞ dB".to_string()
+                                        } else {
+                                            format!("Niveau RTA-M : {:.1} dB", db)
+                                        },
+                                    );
+                                }
+                                RtaMicInputSource::Adat1Xlr(ch) => {
+                                    let db = Self::peak_to_db(self.peaks.input_peaks[ch]);
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(60, 235, 110),
+                                        if db <= -85.0 {
+                                            "Niveau RTA-M : -∞ dB".to_string()
+                                        } else {
+                                            format!("Niveau RTA-M : {:.1} dB", db)
+                                        },
+                                    );
+                                }
+                                _ => {}
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        if ui
+                            .checkbox(
+                                &mut self.cfg.rta_mic_compensation,
+                                "📏 Activer la courbe de compensation usine du micro dbx RTA-M (Champ libre 20 Hz – 20 kHz)",
+                            )
+                            .changed()
+                        {
+                            self.save_state();
+                        }
+
                         ui.add_space(8.0);
 
                         ui.horizontal(|ui| {
                             let btn_all4 = egui::Button::new(
                                 egui::RichText::new(
-                                    "🚀 Lancer Auto-Calibration Complète (4 Enceintes x 3 Salves = 12 Salves)",
+                                    "🚀 Lancer Auto-Calibration Complète (4 Enceintes x 3 Salves -> 8 Bandes EQ)",
                                 )
                                 .strong()
                                 .color(egui::Color32::WHITE),
@@ -4148,9 +4934,10 @@ impl eframe::App for RmeTotalMixApp {
                             ui.add(
                                 egui::ProgressBar::new(progress)
                                     .text(format!(
-                                        "Salve {}/{} en cours d'enregistrement et d'analyse spectrale...",
+                                        "Salve {}/{} en cours d'enregistrement sur {}...",
                                         done_steps + 1,
-                                        total_steps
+                                        total_steps,
+                                        self.cfg.rta_mic_source.label()
                                     ))
                                     .animate(true),
                             );
@@ -4172,7 +4959,7 @@ impl eframe::App for RmeTotalMixApp {
                     Self::styled_card_frame().show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(
-                                "🔊 Générateur Manuel de Sweep Logarithmique (20 Hz -> 20 000 Hz) & Fréquence Fixe",
+                                "🔊 2. Générateur Manuel de Sweep Logarithmique (20 Hz -> 20 000 Hz) & Fréquence Fixe",
                             )
                             .strong()
                             .size(15.0),
@@ -4216,8 +5003,8 @@ impl eframe::App for RmeTotalMixApp {
                                     .step_by(1.0),
                             );
                             ui.add(
-                                egui::Slider::new(&mut self.cal_level_db, -40.0..=-10.0)
-                                    .text("Niveau sécurisé (dB)"),
+                                egui::Slider::new(&mut self.cal_level_db, -35.0..=-3.0)
+                                    .text("Niveau Signal (dB)"),
                             );
                             ui.add(
                                 egui::Slider::new(&mut self.cal_fixed_freq_hz, 20.0..=20000.0)
@@ -4248,7 +5035,7 @@ impl eframe::App for RmeTotalMixApp {
                             if self.sweep_active_until.is_some()
                                 && ui
                                     .button(
-                                        egui::RichText::new("⏹ Arrêter")
+                                        egui::RichText::new("⏹ Arrêter le son de test")
                                             .color(egui::Color32::from_rgb(255, 120, 120)),
                                     )
                                     .clicked()
@@ -4266,7 +5053,7 @@ impl eframe::App for RmeTotalMixApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(
-                                    "📐 Égalisation Paramétrique & Alignement Temporel des 4 Enceintes",
+                                    "📐 3. Égalisation Paramétrique 8 Bandes & Export FabFilter Pro-Q 3",
                                 )
                                 .strong()
                                 .size(15.0),
@@ -4275,12 +5062,39 @@ impl eframe::App for RmeTotalMixApp {
                             if ui
                                 .checkbox(
                                     &mut self.cfg.eq_enabled,
-                                    egui::RichText::new("Activer DSP d'Égalisation Sorties")
+                                    egui::RichText::new("🟢 Activer DSP d'Égalisation 8 Bandes")
                                         .strong(),
                                 )
                                 .changed()
                             {
                                 eq_commit = true;
+                            }
+
+                            ui.separator();
+                            if ui
+                                .button("🔄 Reset EQ à plat (0 dB) sur cette enceinte")
+                                .clicked()
+                            {
+                                self.cfg.speakers[self.selected_speaker_idx].reset_flat();
+                                eq_commit = true;
+                                self.status_msg = format!(
+                                    "EQ 8 bandes remis à plat (0.0 dB) sur {} !",
+                                    self.cfg.speakers[self.selected_speaker_idx].name
+                                );
+                            }
+
+                            if ui
+                                .button("🔄 Reset TOUTES les enceintes à plat (4.0)")
+                                .clicked()
+                            {
+                                for spk in &mut self.cfg.speakers {
+                                    spk.reset_flat();
+                                }
+                                self.autocal.log_report.clear();
+                                eq_commit = true;
+                                self.status_msg =
+                                    "Toutes les 4 enceintes ont été remises à plat (8 bandes à 0.0 dB) !"
+                                        .to_string();
                             }
                         });
                         ui.add_space(6.0);
@@ -4300,15 +5114,22 @@ impl eframe::App for RmeTotalMixApp {
 
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.label("Importer un fichier LiveProfessor / REW (.txt / .lpproj) :");
+                            ui.label("Fichier REW / FabFilter Pro-Q 3 (.txt) :");
                             ui.text_edit_singleline(&mut self.import_path_input);
-                            if ui.button("📂 Importer sur cette enceinte").clicked() {
+                            if ui.button("📂 Importer").clicked() {
                                 self.import_eq_file();
+                            }
+                            if ui
+                                .button("💾 Exporter ces 8 bandes (.txt Pro-Q 3 / REW)")
+                                .clicked()
+                            {
+                                self.export_eq_for_fabfilter_proq3();
                             }
                         });
 
                         ui.add_space(6.0);
                         let spk = &mut self.cfg.speakers[self.selected_speaker_idx];
+                        spk.ensure_8_bands();
 
                         ui.horizontal(|ui| {
                             let r = ui.add(
@@ -4322,9 +5143,9 @@ impl eframe::App for RmeTotalMixApp {
                         });
 
                         ui.add_space(6.0);
-                        egui::Grid::new("eq_bands_grid")
+                        egui::Grid::new("eq_bands_8_grid")
                             .num_columns(4)
-                            .spacing([18.0, 10.0])
+                            .spacing([18.0, 8.0])
                             .show(ui, |ui| {
                                 for (i, band) in spk.bands.iter_mut().enumerate() {
                                     eq_commit |= ui
@@ -4369,7 +5190,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 800.0])
+            .with_inner_size([1280.0, 820.0])
             .with_title("RME 9652 TotalMix Wayland"),
         ..Default::default()
     };
