@@ -457,7 +457,6 @@ struct AutoCalEngine {
     total_bursts: usize,
     step_deadline: Option<Instant>,
     play_child: Option<Child>,
-    play_aux0_child: Option<Child>,
     rec_child: Option<Child>,
     accum_delay_ms: [Vec<f32>; 4],
     accum_polarity: [i32; 4],
@@ -2027,7 +2026,6 @@ context.modules = [
             DbxStereoMode::MonoDualCentered | DbxStereoMode::StereoTwoXlr => (2, "[ FL FR ]"),
         };
 
-        // Vérifie si les vrais plugins C LADSPA (gate_1410 + sc4m_1916) sont disponibles
         let ladspa_paths = if self.cfg.dbx.backend == VocalDspBackend::LadspaRealPlugins {
             Self::detect_ladspa_swh_plugins()
         } else {
