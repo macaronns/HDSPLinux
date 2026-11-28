@@ -76,16 +76,18 @@ impl Default for HdspPeakRms {
 const SNDRV_HDSP_IOCTL_GET_PEAK_RMS: libc::c_ulong = 0x83B0_4840;
 
 const IN_ADA8000_FIRST: usize = 8; // Entrées ADAT 2 = 8..15 (In 9..16)
-const PB_1_L: usize = 26;
-const PB_2_R: usize = 27;
-const PB_9_FL: usize = 34;
-const PB_10_FR: usize = 35;
-const PB_11_FC: usize = 36;
-const PB_12_LFE: usize = 37;
-const PB_13_RL: usize = 38;
-const PB_14_RR: usize = 39;
-const PB_15_SL: usize = 40;
-const PB_16_SR: usize = 41;
+const PB_1_L: usize = 26;          // AUX0
+const PB_2_R: usize = 27;          // AUX1
+const PB_3_MON_L: usize = 28;      // AUX2 : Canal matériel dédié au retour monitoring vocal
+const PB_4_MON_R: usize = 29;      // AUX3 : Canal matériel dédié au retour monitoring vocal
+const PB_9_FL: usize = 34;         // AUX8
+const PB_10_FR: usize = 35;        // AUX9
+const PB_11_FC: usize = 36;        // AUX10
+const PB_12_LFE: usize = 37;       // AUX11
+const PB_13_RL: usize = 38;        // AUX12
+const PB_14_RR: usize = 39;        // AUX13
+const PB_15_SL: usize = 40;        // AUX14
+const PB_16_SR: usize = 41;        // AUX15
 
 const OUT_ADAT9_AVG: usize = 8;
 const OUT_ADAT10_AVD: usize = 9;
@@ -130,9 +132,9 @@ impl Default for DbxStereoMode {
 // Choix du vrai moteur DSP pour l'onglet 2 (FabFilter/Carla, LADSPA C swh-plugins, ou Builtin)
 #[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
 enum VocalDspBackend {
-    CarlaFabFilterRack, // Route les XLR vers Carla (FabFilter Pro-Q3/Pro-C2/Pro-DS/Pro-G via yabridge) -> Micro Virtuel
-    LadspaRealPlugins,  // Vrais plugins C LADSPA (gate_1410.so + sc4m_1916.so) + Biquads dans pipewire-filter-chain
-    BuiltinBiquadsOnly, // Filtres biquads PipeWire internes sans dépendance
+    CarlaFabFilterRack,
+    LadspaRealPlugins,
+    BuiltinBiquadsOnly,
 }
 
 impl Default for VocalDspBackend {
@@ -255,6 +257,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_monitor_gain_db() -> f32 {
+    -25.0_f32
+}
+
 fn default_ada8000_xlr_mask() -> [bool; 8] {
     [true, true, false, false, false, false, false, false]
 }
@@ -286,6 +292,8 @@ struct Dbx286sConfig {
     ur22_xlr2_enabled: bool,
     #[serde(default)]
     monitor_to_rme_speakers: bool,
+    #[serde(default = "default_monitor_gain_db")]
+    monitor_gain_db: f32, // Atténuation matérielle dédiée au retour voix (-25 dB par défaut)
     target_source: String,
     preamp_gain_db: f32,
     highpass_80hz: bool,
@@ -313,15 +321,16 @@ impl Default for Dbx286sConfig {
             ur22_xlr1_enabled: true,
             ur22_xlr2_enabled: false,
             monitor_to_rme_speakers: false,
+            monitor_gain_db: -25.0,
             target_source: String::new(),
-            preamp_gain_db: 4.0,
+            preamp_gain_db: 0.0,
             highpass_80hz: false,
             deep_bass_65hz: true,
-            comp_drive: 6.5,
-            comp_density: 7.0,
+            comp_drive: 5.5,
+            comp_density: 6.0,
             deesser_freq_hz: 5600.0,
             deesser_amount: 6.5,
-            enhancer_lf_detail: 7.5,
+            enhancer_lf_detail: 6.5,
             enhancer_hf_detail: 2.0,
             gate_threshold_db: -48.0,
             gate_ratio: 2.0,
@@ -420,7 +429,7 @@ impl Default for SavedConfig {
             clock_rate: ClockRate::Hz44100,
             dcp_mute_ch78_hi_vin: false,
             safe_limit_locked: true,
-            master_db: -15.2,
+            master_db: -20.0,
             front_trim_db: 0.0,
             rear_trim_db: -2.4,
             center_mix_db: -3.0,
@@ -475,7 +484,6 @@ impl Default for AutoCalEngine {
             total_bursts: 3,
             step_deadline: None,
             play_child: None,
-            play_aux0_child: None,
             rec_child: None,
             accum_delay_ms: Default::default(),
             accum_polarity: [0; 4],
@@ -498,7 +506,6 @@ struct RmeTotalMixApp {
     cal_level_db: f32,
     cal_fixed_freq_hz: f32,
     sweep_child: Option<Child>,
-    sweep_aux0_child: Option<Child>,
     sweep_active_until: Option<Instant>,
     autocal: AutoCalEngine,
     eq_dsp_child: Option<Child>,
@@ -513,8 +520,6 @@ struct RmeTotalMixApp {
     presets: Vec<NamedPreset>,
     selected_preset_idx: usize,
     new_preset_name: String,
-
-    available_mic_sources: Vec<String>,
 
     card_index: usize,
     ctl_handle: *mut libc::c_void,
@@ -564,6 +569,10 @@ impl RmeTotalMixApp {
         if cfg.safe_limit_locked && cfg.master_db > -12.0 {
             cfg.master_db = -12.0;
         }
+        // Sécurité auditive : bride le gain de monitoring au démarrage s'il était trop haut
+        if cfg.dbx.monitor_gain_db > -6.0 {
+            cfg.dbx.monitor_gain_db = -25.0;
+        }
 
         let mut presets = Self::load_or_init_presets();
         for p in &mut presets {
@@ -572,7 +581,6 @@ impl RmeTotalMixApp {
             }
         }
 
-        let available_mic_sources = Self::scan_pipewire_mic_sources();
         let target_hz = cfg.clock_rate.as_hz();
 
         let mut app = Self {
@@ -583,10 +591,9 @@ impl RmeTotalMixApp {
             show_adat1_in_dbx: false,
             cal_target: CalibrationTarget::AllActiveSpeakers,
             cal_duration_sec: 6.0,
-            cal_level_db: -12.0,
+            cal_level_db: -32.0, // Niveau de calibration doux par défaut (-32 dB)
             cal_fixed_freq_hz: 1000.0,
             sweep_child: None,
-            sweep_aux0_child: None,
             sweep_active_until: None,
             autocal: AutoCalEngine::default(),
             eq_dsp_child: None,
@@ -599,7 +606,6 @@ impl RmeTotalMixApp {
             presets,
             selected_preset_idx: 0,
             new_preset_name: "Mon Preset Perso".to_string(),
-            available_mic_sources,
             card_index,
             ctl_handle,
             hwdep_file,
@@ -743,15 +749,15 @@ impl RmeTotalMixApp {
 
         let mut cinema_71 = SavedConfig::default();
         cinema_71.mode = RoutingMode::Surround71;
-        cinema_71.master_db = -16.5;
+        cinema_71.master_db = -18.0;
 
         let mut cinema_dcp = SavedConfig::default();
         cinema_dcp.mode = RoutingMode::Cinema71Dcp;
-        cinema_dcp.master_db = -16.5;
+        cinema_dcp.master_db = -18.0;
 
         let list = vec![
             NamedPreset {
-                name: "1. Config Windows d'origine (Mirror -15.2 dB)".to_string(),
+                name: "1. Config Windows d'origine (Mirror -20.0 dB)".to_string(),
                 config: win_default,
             },
             NamedPreset {
@@ -785,57 +791,102 @@ impl RmeTotalMixApp {
         }
     }
 
-    fn scan_pipewire_mic_sources() -> Vec<String> {
-        let mut sources = Vec::new();
-        if let Ok(out) = Command::new("pactl")
-            .args(["list", "short", "sources"])
-            .output()
-        {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            for line in stdout.lines() {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if let Some(src_name) = cols.get(1).copied() {
-                    if !src_name.ends_with(".monitor") && !src_name.contains("dbx286s") {
-                        sources.push(src_name.to_string());
+    fn detect_ladspa_swh_plugins() -> Option<(String, String)> {
+        static CACHE: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                let mut search_dirs: Vec<PathBuf> = Vec::new();
+                if let Ok(env_path) = env::var("LADSPA_PATH") {
+                    for p in env_path.split(':') {
+                        if !p.is_empty() {
+                            search_dirs.push(PathBuf::from(p));
+                        }
                     }
                 }
-            }
-        }
-        sources.sort();
-        println!("[DEBUG] Micros PipeWire détectés : {:?}", sources);
-        sources
+                if let Ok(user) = env::var("USER") {
+                    search_dirs.push(PathBuf::from(format!(
+                        "/etc/profiles/per-user/{}/lib/ladspa",
+                        user
+                    )));
+                }
+                search_dirs.push(PathBuf::from("/run/current-system/sw/lib/ladspa"));
+                if let Ok(home) = env::var("HOME") {
+                    search_dirs.push(PathBuf::from(&home).join(".nix-profile/lib/ladspa"));
+                    search_dirs.push(PathBuf::from(&home).join(".ladspa"));
+                }
+
+                if let Ok(entries) = fs::read_dir("/nix/store") {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name_str = name.to_string_lossy();
+                        if name_str.contains("ladspa") || name_str.contains("swh-plugins") {
+                            let candidate = entry.path().join("lib/ladspa");
+                            if candidate.exists() {
+                                search_dirs.push(candidate);
+                            }
+                        }
+                    }
+                }
+
+                for dir in search_dirs {
+                    let gate_so = dir.join("gate_1410.so");
+                    let sc4m_so = dir.join("sc4m_1916.so");
+                    if gate_so.exists() && sc4m_so.exists() {
+                        let g = gate_so.to_string_lossy().to_string();
+                        let s = sc4m_so.to_string_lossy().to_string();
+                        println!(
+                            "[DEBUG] [LADSPA] Plugins trouvés dans le store Nix : {} & {}",
+                            g, s
+                        );
+                        return Some((g, s));
+                    }
+                }
+                None
+            })
+            .clone()
     }
 
-    /// Cherche si les vrais plugins C LADSPA (swh-plugins : sc4m_1916.so et gate_1410.so)
-    /// sont installés sur ce système NixOS / Linux
-    fn detect_ladspa_swh_plugins() -> Option<(String, String)> {
-        let mut search_dirs: Vec<PathBuf> = Vec::new();
-        if let Ok(env_path) = env::var("LADSPA_PATH") {
-            for p in env_path.split(':') {
-                if !p.is_empty() {
-                    search_dirs.push(PathBuf::from(p));
-                }
-            }
-        }
-        search_dirs.push(PathBuf::from("/run/current-system/sw/lib/ladspa"));
-        if let Ok(home) = env::var("HOME") {
-            search_dirs.push(PathBuf::from(&home).join(".nix-profile/lib/ladspa"));
-            search_dirs.push(PathBuf::from(&home).join(".ladspa"));
-        }
-        search_dirs.push(PathBuf::from("/usr/lib/ladspa"));
-        search_dirs.push(PathBuf::from("/usr/lib64/ladspa"));
+    /// Trouve le dossier contenant la vraie bibliothèque `libjack.so.0` de PipeWire dans `/nix/store`
+    /// afin que Carla n'utilise jamais le `libjack.so` de JACK2 (`JackShmReadWritePtr`) !
+    fn detect_pipewire_jack_lib_dir() -> Option<String> {
+        static PW_JACK_CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        PW_JACK_CACHE
+            .get_or_init(|| {
+                let mut candidates: Vec<PathBuf> = vec![
+                    PathBuf::from("/run/current-system/sw/lib/pipewire-0.3/jack"),
+                    PathBuf::from("/usr/lib/pipewire-0.3/jack"),
+                    PathBuf::from("/usr/lib64/pipewire-0.3/jack"),
+                ];
 
-        for dir in search_dirs {
-            let gate_so = dir.join("gate_1410.so");
-            let sc4m_so = dir.join("sc4m_1916.so");
-            if gate_so.exists() && sc4m_so.exists() {
-                return Some((
-                    gate_so.to_string_lossy().to_string(),
-                    sc4m_so.to_string_lossy().to_string(),
-                ));
-            }
-        }
-        None
+                if let Ok(entries) = fs::read_dir("/nix/store") {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name_str = name.to_string_lossy();
+                        if name_str.contains("pipewire-") && !name_str.ends_with(".drv") {
+                            let p1 = entry.path().join("lib/pipewire-0.3/jack");
+                            let p2 = entry.path().join("lib");
+                            if p1.join("libjack.so.0").exists() {
+                                candidates.insert(0, p1);
+                            } else if p2.join("libjack.so.0").exists() {
+                                candidates.insert(0, p2);
+                            }
+                        }
+                    }
+                }
+
+                for dir in candidates {
+                    if dir.join("libjack.so.0").exists() {
+                        let s = dir.to_string_lossy().to_string();
+                        println!(
+                            "[DEBUG] [PIPEWIRE-JACK] Bibliothèque libjack.so.0 de PipeWire localisée dans : {}",
+                            s
+                        );
+                        return Some(s);
+                    }
+                }
+                None
+            })
+            .clone()
     }
 
     fn ensure_rme_pro_audio_profile() -> Option<String> {
@@ -871,6 +922,7 @@ impl RmeTotalMixApp {
         None
     }
 
+    /// Dé-mute uniquement les Sinks de la RME sans JAMAIS forcer leur volume à 100%
     fn ensure_rme_pipewire_sinks_unmuted(&self) {
         for sink in [
             "alsa_output.pci-0000_05_00.0.pro-output-0",
@@ -881,13 +933,6 @@ impl RmeTotalMixApp {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            if self.cfg.master_db <= -12.0 {
-                let _ = Command::new("pactl")
-                    .args(["set-sink-volume", sink, "100%"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
         }
     }
 
@@ -1006,9 +1051,9 @@ impl RmeTotalMixApp {
     }
 
     fn play_safe_test_tone(&mut self) {
-        println!("[DEBUG] Lancement test bruit rose sécurisé (-20 dB)");
-        if self.cfg.master_db > -15.0 {
-            self.cfg.master_db = -20.0;
+        println!("[DEBUG] Lancement test bruit rose sécurisé (-22 dB)");
+        if self.cfg.master_db > -18.0 {
+            self.cfg.master_db = -22.0;
             self.apply_routing_matrix(true);
         }
         self.ensure_rme_pipewire_sinks_unmuted();
@@ -1018,7 +1063,7 @@ impl RmeTotalMixApp {
             .stderr(Stdio::null())
             .spawn();
         self.status_msg =
-            "Test Bruit Rose sécurisé lancé (1 cycle stéréo, Master protégé <= -15 dB)."
+            "Test Bruit Rose sécurisé lancé (1 cycle stéréo, Master protégé <= -18 dB)."
                 .to_string();
     }
 
@@ -1090,41 +1135,80 @@ impl RmeTotalMixApp {
         }
     }
 
-    /// Lance l'interface Carla (avec le fichier de rack ~/.config/rme9652-totalmix/fabfilter_re20.carxp s'il existe)
-    /// et relie automatiquement les prises XLR cochées -> Carla (FabFilter) -> Micro Virtuel Discord
+    /// CORRIGÉ : Injecte directement le dossier `libjack.so.0` de PipeWire dans `LD_LIBRARY_PATH`
+    /// et ne passe le fichier `.carxp` qu'une fois le moteur initialisé (évite `JackShmReadWritePtr` et `Engine is not initialized`) !
     fn launch_carla_fabfilter_rack(&mut self) {
         let Some(conf_dir) = Self::config_dir() else { return };
         let carxp_path = conf_dir.join("fabfilter_re20.carxp");
 
-        let mut cmd = Command::new("carla");
-        if carxp_path.exists() {
-            cmd.arg(&carxp_path);
+        let already_running = Command::new("pgrep")
+            .args(["-x", "carla"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+            || Command::new("pgrep")
+                .args(["-f", ".carla-wrapped"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+
+        if already_running {
+            println!("[DEBUG] [CARLA] Carla est déjà ouvert : câblage direct des ports PipeWire !");
+            self.cfg.dbx.backend = VocalDspBackend::CarlaFabFilterRack;
+            self.cfg.dbx.enabled = true;
+            self.restart_dbx286s_dsp();
+            self.status_msg =
+                "Carla déjà ouvert : tes prises XLR ont été reliées à Carla -> Micro Virtuel !"
+                    .to_string();
+            return;
         }
 
-        match cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        let rate_num = self.cfg.clock_rate.as_hz();
+        let mut cmd = Command::new("carla");
+        cmd.env("PIPEWIRE_LATENCY", format!("256/{}", rate_num));
+
+        // Injecte le libjack.so.0 de PipeWire en tête de LD_LIBRARY_PATH pour court-circuiter JACK2 (JackShmReadWritePtr)
+        if let Some(pw_jack_lib) = Self::detect_pipewire_jack_lib_dir() {
+            cmd.env("LD_LIBRARY_PATH", &pw_jack_lib);
+            println!(
+                "[DEBUG] [CARLA] Lancement de Carla avec LD_LIBRARY_PATH={} (PipeWire-JACK forcé)",
+                pw_jack_lib
+            );
+        } else {
+            cmd.env_remove("LD_LIBRARY_PATH");
+        }
+
+        // Ne passe le projet .carxp que s'il existe et contient un rack valide (> 64 octets)
+        if carxp_path.exists() {
+            if let Ok(meta) = fs::metadata(&carxp_path) {
+                if meta.len() > 64 {
+                    cmd.arg(&carxp_path);
+                }
+            }
+        }
+
+        match cmd.stdout(Stdio::null()).stderr(Stdio::inherit()).spawn() {
             Ok(child) => {
                 self.carla_child = Some(child);
                 self.cfg.dbx.backend = VocalDspBackend::CarlaFabFilterRack;
                 self.cfg.dbx.enabled = true;
                 self.restart_dbx286s_dsp();
                 self.status_msg = format!(
-                    "Carla ouvert ! Ajoute tes FabFilter (Pro-G -> Pro-Q3 -> Pro-C2 -> Pro-DS) et sauvegarde sous {:?}",
+                    "Carla démarré sur PipeWire-JACK ! Dans Carla, vérifie Engine -> Audio Driver = JACK, puis sauvegarde sous {:?}",
                     carxp_path
                 );
                 println!("[DEBUG] [CARLA] Hôte Carla lancé pour les plugins FabFilter.");
             }
             Err(e) => {
                 self.status_msg = format!(
-                    "Impossible de lancer 'carla' ({}). Ajoute pkgs.carla et pkgs.yabridge dans NixOS !",
+                    "Erreur au lancement de Carla : {}. Vérifie qu'il est bien dans home.nix.",
                     e
                 );
-                eprintln!("[ERREUR] Échec lancement carla : {}", e);
+                eprintln!("[ERREUR CARLA] {}", e);
             }
         }
     }
 
-    /// Exporte les 8 bandes d'EQ de l'enceinte sélectionnée au format standard REW / EqualizerAPO (.txt)
-    /// directement lisible ou recopiable dans FabFilter Pro-Q 3
     fn export_eq_for_fabfilter_proq3(&mut self) {
         let Some(conf_dir) = Self::config_dir() else { return };
         let spk = &self.cfg.speakers[self.selected_speaker_idx];
@@ -1162,21 +1246,16 @@ impl RmeTotalMixApp {
                 "Profil EQ 8 bandes exporté pour FabFilter Pro-Q 3 / REW dans : {:?}",
                 out_path
             );
-            println!(
-                "[DEBUG] [EXPORT PRO-Q3] Fichier écrit dans {:?}",
-                out_path
-            );
+            println!("[DEBUG] [EXPORT PRO-Q3] Fichier écrit dans {:?}", out_path);
         }
     }
 
-    fn spawn_guaranteed_rme_calibration_playback(
-        &self,
-        wav_path: &PathBuf,
-    ) -> (Option<Child>, Option<Child>) {
+    /// CORRIGÉ : Ne lance qu'UN SEUL flux `pw-play` (plus de doublon +6 dB) et ne force jamais le volume système à 100%
+    fn spawn_guaranteed_rme_calibration_playback(&self, wav_path: &PathBuf) -> Option<Child> {
         self.ensure_rme_pipewire_sinks_unmuted();
         let wav_str = wav_path.to_string_lossy().to_string();
 
-        let direct_aux8 = Command::new("pw-play")
+        Command::new("pw-play")
             .args([
                 "--target",
                 "alsa_output.pci-0000_05_00.0.pro-output-0",
@@ -1186,16 +1265,7 @@ impl RmeTotalMixApp {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
-            .ok();
-
-        let virtual_71 = Command::new("pw-play")
-            .args(["--target", "rme9652_71_sink", &wav_str])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok();
-
-        (direct_aux8, virtual_71)
+            .ok()
     }
 
     fn spawn_rta_mic_recorder(&self, sample_rate: u32, wav_rec_path: &PathBuf) -> Option<Child> {
@@ -1324,7 +1394,6 @@ impl RmeTotalMixApp {
             total_bursts: 3,
             step_deadline: None,
             play_child: None,
-            play_aux0_child: None,
             rec_child: None,
             accum_delay_ms: Default::default(),
             accum_polarity: [0; 4],
@@ -1368,29 +1437,28 @@ impl RmeTotalMixApp {
             &wav_play_path,
             sample_rate,
             burst_duration_sec,
-            self.cal_level_db.clamp(-35.0, -3.0),
+            self.cal_level_db.clamp(-55.0, -15.0),
             burst_num,
         );
 
         println!(
-            "[DEBUG] [AUTO-CAL] Enceinte '{}' -> Salve {}/{} (Micro dbx RTA-M sur : {})",
+            "[DEBUG] [AUTO-CAL] Enceinte '{}' -> Salve {}/{} à {:.1} dB (Micro dbx RTA-M sur : {})",
             spk_name,
             burst_num,
             self.autocal.total_bursts,
+            self.cal_level_db,
             self.cfg.rta_mic_source.label()
         );
 
         self.autocal.rec_child = self.spawn_rta_mic_recorder(sample_rate, &wav_rec_path);
-        let (p1, p2) = self.spawn_guaranteed_rme_calibration_playback(&wav_play_path);
-        self.autocal.play_child = p1;
-        self.autocal.play_aux0_child = p2;
+        self.autocal.play_child = self.spawn_guaranteed_rme_calibration_playback(&wav_play_path);
 
         self.autocal.step_deadline =
             Some(Instant::now() + Duration::from_secs_f32(burst_duration_sec + 0.35));
 
         self.status_msg = format!(
-            "🎯 Auto-Calibration (dbx RTA-M) : {} — Salve {}/{} en cours...",
-            spk_name, burst_num, self.autocal.total_bursts
+            "🎯 Auto-Calibration (dbx RTA-M) : {} — Salve {}/{} en cours ({:.0} dB)...",
+            spk_name, burst_num, self.autocal.total_bursts, self.cal_level_db
         );
     }
 
@@ -1438,20 +1506,22 @@ impl RmeTotalMixApp {
         for n in 0..total_frames {
             let mut val = 0.0_f32;
 
+            // Impulsion douce (plafonnée à 0.65 * amp au lieu de 1.4 * amp pour ne jamais claquer)
             if n >= impulse_start && n < impulse_start + (sample_rate as usize / 500) {
                 let k = n - impulse_start;
                 val = if k < (sample_rate as usize / 1000) {
-                    amp * 1.4
+                    amp * 0.65
                 } else {
-                    -amp * 0.9
+                    -amp * 0.45
                 };
             } else if n >= sweep_start && n < sweep_start + sweep_frames {
                 let ns = n - sweep_start;
                 let t = ns as f64 / f64::from(sample_rate);
-                let fade = if ns < 1000 {
-                    ns as f32 / 1000.0
-                } else if ns + 1000 > sweep_frames {
-                    (sweep_frames - ns) as f32 / 1000.0
+                let fade_len = (sample_rate as usize / 8).max(1000); // Fondu doux de 125 ms
+                let fade = if ns < fade_len {
+                    ns as f32 / fade_len as f32
+                } else if ns + fade_len > sweep_frames {
+                    (sweep_frames - ns) as f32 / fade_len as f32
                 } else {
                     1.0
                 };
@@ -1461,13 +1531,13 @@ impl RmeTotalMixApp {
                     * f1
                     * (t_sweep / ln_ratio)
                     * (((t / t_sweep) * ln_ratio).exp() - 1.0);
-                let mut sig = phase_sweep.sin() as f32 * 0.68;
+                let mut sig = phase_sweep.sin() as f32 * 0.50;
 
                 if burst_num >= 2 {
                     let mut multi = 0.0_f32;
                     for freq in AUTOCAL_FREQS.iter().copied() {
                         let ph = 2.0 * std::f64::consts::PI * f64::from(freq) * t;
-                        multi += ph.sin() as f32 * 0.04;
+                        multi += ph.sin() as f32 * 0.025;
                     }
                     sig += multi;
                 }
@@ -1632,7 +1702,7 @@ impl RmeTotalMixApp {
                 let measured_rel = mean_bands[b] - ref_1khz;
                 let desired_rel = target_curve_offset[b];
                 let raw_corr = (desired_rel - measured_rel) * 0.75;
-                let safe_gain = raw_corr.clamp(-10.0, 6.0);
+                let safe_gain = raw_corr.clamp(-10.0, 4.5);
 
                 spk.bands[b].enabled = true;
                 spk.bands[b].freq_hz = AUTOCAL_FREQS[b];
@@ -1676,10 +1746,6 @@ impl RmeTotalMixApp {
         }
 
         if let Some(mut c) = self.autocal.play_child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        if let Some(mut c) = self.autocal.play_aux0_child.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -1827,7 +1893,7 @@ context.modules = [
         let sample_rate = self.cfg.clock_rate.as_hz();
         let duration = self.cal_duration_sec.clamp(2.0, 20.0);
         let total_frames = (sample_rate as f32 * duration) as usize;
-        let amp = 10.0_f32.powf(self.cal_level_db.clamp(-40.0, -3.0) / 20.0);
+        let amp = 10.0_f32.powf(self.cal_level_db.clamp(-55.0, -15.0) / 20.0);
 
         let wav_path = PathBuf::from("/tmp/rme9652_calibration_sweep.wav");
         let Ok(mut file) = fs::File::create(&wav_path) else {
@@ -1892,24 +1958,22 @@ context.modules = [
         let _ = file.write_all(&buf);
         self.apply_calibration_solo_routing();
 
-        let (c1, c2) = self.spawn_guaranteed_rme_calibration_playback(&wav_path);
-        if c1.is_some() || c2.is_some() {
-            self.sweep_child = c1;
-            self.sweep_aux0_child = c2;
+        if let Some(c) = self.spawn_guaranteed_rme_calibration_playback(&wav_path) {
+            self.sweep_child = Some(c);
             self.sweep_active_until =
                 Some(Instant::now() + Duration::from_secs_f32(duration + 0.3));
             println!(
-                "[DEBUG] Signal de calibration envoyé aux sorties RME (log_sweep={}, durée={}s, niveau={} dB, cible={:?})",
+                "[DEBUG] Signal de calibration doux envoyé aux sorties RME (log_sweep={}, durée={}s, niveau={} dB, cible={:?})",
                 is_log_sweep, duration, self.cal_level_db, self.cal_target
             );
             self.status_msg = if is_log_sweep {
                 format!(
-                    "🔊 Sweep 20 Hz -> 20 000 Hz en lecture directe sur la RME ({:.0}s à {:.1} dB, cible {:?})...",
+                    "🔊 Sweep doux 20 Hz -> 20 000 Hz en lecture ({:.0}s à {:.1} dB, cible {:?})...",
                     duration, self.cal_level_db, self.cal_target
                 )
             } else {
                 format!(
-                    "🔊 Tonalité fixe {:.0} Hz en lecture directe sur la RME ({:.0}s à {:.1} dB, cible {:?})...",
+                    "🔊 Tonalité fixe {:.0} Hz en lecture ({:.0}s à {:.1} dB, cible {:?})...",
                     self.cal_fixed_freq_hz, duration, self.cal_level_db, self.cal_target
                 )
             };
@@ -1927,31 +1991,20 @@ context.modules = [
                 self.set_matrix_point_db(PB_10_FR, OUT_ADAT10_AVD, db_front);
                 self.set_matrix_point_db(PB_9_FL, OUT_ADAT13_ARG, db_rear);
                 self.set_matrix_point_db(PB_10_FR, OUT_ADAT14_ARD, db_rear);
-
-                self.set_matrix_point_db(PB_1_L, OUT_ADAT9_AVG, db_front);
-                self.set_matrix_point_db(PB_2_R, OUT_ADAT10_AVD, db_front);
-                self.set_matrix_point_db(PB_1_L, OUT_ADAT13_ARG, db_rear);
-                self.set_matrix_point_db(PB_2_R, OUT_ADAT14_ARD, db_rear);
             }
             CalibrationTarget::FrontLeftAdat9 => {
                 self.set_matrix_point_db(PB_9_FL, OUT_ADAT9_AVG, db_front);
-                self.set_matrix_point_db(PB_1_L, OUT_ADAT9_AVG, db_front);
             }
             CalibrationTarget::FrontRightAdat10 => {
                 self.set_matrix_point_db(PB_9_FL, OUT_ADAT10_AVD, db_front);
                 self.set_matrix_point_db(PB_10_FR, OUT_ADAT10_AVD, db_front);
-                self.set_matrix_point_db(PB_1_L, OUT_ADAT10_AVD, db_front);
-                self.set_matrix_point_db(PB_2_R, OUT_ADAT10_AVD, db_front);
             }
             CalibrationTarget::RearLeftAdat13 => {
                 self.set_matrix_point_db(PB_9_FL, OUT_ADAT13_ARG, db_rear);
-                self.set_matrix_point_db(PB_1_L, OUT_ADAT13_ARG, db_rear);
             }
             CalibrationTarget::RearRightAdat14 => {
                 self.set_matrix_point_db(PB_9_FL, OUT_ADAT14_ARD, db_rear);
                 self.set_matrix_point_db(PB_10_FR, OUT_ADAT14_ARD, db_rear);
-                self.set_matrix_point_db(PB_1_L, OUT_ADAT14_ARD, db_rear);
-                self.set_matrix_point_db(PB_2_R, OUT_ADAT14_ARD, db_rear);
             }
         }
     }
@@ -1961,15 +2014,7 @@ context.modules = [
             let _ = child.kill();
             let _ = child.wait();
         }
-        if let Some(mut child) = self.sweep_aux0_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
         if let Some(mut child) = self.autocal.play_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(mut child) = self.autocal.play_aux0_child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -1987,17 +2032,15 @@ context.modules = [
         }
     }
 
-    /// MOTEUR DSP VOCAL (3 MODES SANS RÉINVENTER LA ROUE) :
-    /// 1) Mode `CarlaFabFilterRack` : Crée un micro virtuel neutre et câble automatiquement
-    ///    `XLR cochés -> Carla (FabFilter VST3 via yabridge) -> Micro Virtuel Discord`.
-    /// 2) Mode `LadspaRealPlugins` : Charge les vrais plugins C LADSPA `gate_1410.so` (Expander/Gate)
-    ///    et `sc4m_1916.so` (Compresseur RMS OverEasy Soft-Knee) dans `pipewire-filter-chain`.
-    /// 3) Mode `BuiltinBiquadsOnly` : Filtres biquads PipeWire internes de secours.
     fn restart_dbx286s_dsp(&mut self) {
         if let Some(mut child) = self.dbx_child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+
+        // Met à jour immédiatement le gain matériel du retour monitoring (PB_3_MON_L / PB_4_MON_R) dans le FPGA
+        self.apply_routing_matrix(false);
+
         if !self.cfg.dbx.enabled {
             self.status_msg = "Processeur vocal RE20 désactivé.".to_string();
             println!("[DEBUG] [VOCAL DSP] Processeur vocal arrêté.");
@@ -2015,11 +2058,13 @@ context.modules = [
         } else {
             (85.0, 1.2)
         };
-        let lf_boost_db = self.cfg.dbx.enhancer_lf_detail * 0.9;
-        let mud_cut_db = -(self.cfg.dbx.enhancer_lf_detail * 0.6);
-        let deess_cut_db = -(self.cfg.dbx.deesser_amount * 1.2);
-        let hf_shelf_db = self.cfg.dbx.enhancer_hf_detail * 1.1;
-        let makeup_db = self.cfg.dbx.preamp_gain_db + (self.cfg.dbx.comp_drive * 0.5);
+        let lf_boost_db = self.cfg.dbx.enhancer_lf_detail * 0.75;
+        let mud_cut_db = -(self.cfg.dbx.enhancer_lf_detail * 0.55);
+        let deess_cut_db = -(self.cfg.dbx.deesser_amount * 1.1);
+        let hf_shelf_db = self.cfg.dbx.enhancer_hf_detail * 0.9;
+        // Gain de compensation doux (pas de sur-amplification brutale)
+        let makeup_db = (self.cfg.dbx.preamp_gain_db + (self.cfg.dbx.comp_drive * 0.25))
+            .clamp(-12.0, 10.0);
 
         let (channels_num, pos_array) = match self.cfg.dbx.stereo_mode {
             DbxStereoMode::MonoSingleCh => (1, "[ MONO ]"),
@@ -2033,7 +2078,6 @@ context.modules = [
         };
 
         let graph_section = if self.cfg.dbx.backend == VocalDspBackend::CarlaFabFilterRack {
-            // En mode Carla / FabFilter, le micro virtuel est un pont pur (0.0 dB) qui reçoit la sortie de Carla !
             r#"                nodes = [
                     {
                         type    = builtin
@@ -2044,13 +2088,8 @@ context.modules = [
                 ]"#
             .to_string()
         } else if let Some((gate_so, sc4m_so)) = ladspa_paths {
-            // Vrais plugins C LADSPA (Steve Harris gate_1410 + sc4m_1916) + Biquads
-            let comp_thresh = -10.0 - (self.cfg.dbx.comp_drive * 2.2);
-            let comp_ratio = 1.5 + (self.cfg.dbx.comp_density * 0.55);
-            println!(
-                "[DEBUG] [LADSPA] Chargement des vrais plugins C : {} et {}",
-                gate_so, sc4m_so
-            );
+            let comp_thresh = -12.0 - (self.cfg.dbx.comp_drive * 2.0);
+            let comp_ratio = 1.5 + (self.cfg.dbx.comp_density * 0.5);
             format!(
                 r#"                nodes = [
                     {{
@@ -2113,12 +2152,12 @@ context.modules = [
                     }}
                 ]
                 links = [
-                    {{ output = "dbx_hp:Out"                        input = "dbx_real_gate:Input" }}
-                    {{ output = "dbx_real_gate:Output"              input = "dbx_real_comp:Input" }}
-                    {{ output = "dbx_real_comp:Output"              input = "dbx_lf_punch:In" }}
-                    {{ output = "dbx_lf_punch:Out"                  input = "dbx_mud_cut:In" }}
-                    {{ output = "dbx_mud_cut:Out"                   input = "dbx_deesser:In" }}
-                    {{ output = "dbx_deesser:Out"                   input = "dbx_hf_detail:In" }}
+                    {{ output = "dbx_hp:Out"           input = "dbx_real_gate:Input" }}
+                    {{ output = "dbx_real_gate:Output" input = "dbx_real_comp:Input" }}
+                    {{ output = "dbx_real_comp:Output" input = "dbx_lf_punch:In" }}
+                    {{ output = "dbx_lf_punch:Out"     input = "dbx_mud_cut:In" }}
+                    {{ output = "dbx_mud_cut:Out"      input = "dbx_deesser:In" }}
+                    {{ output = "dbx_deesser:Out"      input = "dbx_hf_detail:In" }}
                 ]"#,
                 hp_freq = hp_freq,
                 gate_so = gate_so,
@@ -2126,7 +2165,7 @@ context.modules = [
                 sc4m_so = sc4m_so,
                 comp_thresh = comp_thresh,
                 comp_ratio = comp_ratio,
-                makeup_db = makeup_db.clamp(0.0, 24.0),
+                makeup_db = makeup_db.clamp(0.0, 12.0),
                 lf_freq = lf_freq,
                 lf_q = lf_q,
                 lf_boost_db = lf_boost_db,
@@ -2136,7 +2175,6 @@ context.modules = [
                 hf_shelf_db = hf_shelf_db,
             )
         } else {
-            // Fallback Biquads natifs PipeWire
             format!(
                 r#"                nodes = [
                     {{
@@ -2183,7 +2221,7 @@ context.modules = [
                 mud_cut_db = mud_cut_db,
                 deess_freq = self.cfg.dbx.deesser_freq_hz,
                 deess_cut_db = deess_cut_db,
-                hf_shelf_db = hf_shelf_db + (makeup_db * 0.2),
+                hf_shelf_db = hf_shelf_db,
             )
         };
 
@@ -2293,53 +2331,166 @@ context.modules = [
 
                 let ports_clone = selected_ports.clone();
                 thread::spawn(move || {
-                    for delay_ms in [220_u64, 600_u64] {
-                        thread::sleep(Duration::from_millis(delay_ms));
+                    let max_attempts = if backend_mode == VocalDspBackend::CarlaFabFilterRack {
+                        16
+                    } else {
+                        2
+                    };
+
+                    for attempt in 0..max_attempts {
+                        thread::sleep(Duration::from_millis(if attempt == 0 { 250 } else { 550 }));
+
+                        // Si le monitoring sur la RME est activé, on le route vers AUX2 / AUX3 (PB_3_MON_L / PB_4_MON_R)
+                        // dont le volume est atténué matériellement dans le FPGA RME par `monitor_gain_db` (-25 dB par défaut) !
+                        if monitor_to_rme {
+                            match stereo_mode {
+                                DbxStereoMode::MonoSingleCh => {
+                                    let _ = Command::new("pw-link")
+                                        .args([
+                                            "dbx286s_virtual_mic:capture_MONO",
+                                            "alsa_output.pci-0000_05_00.0.pro-output-0:playback_AUX2",
+                                        ])
+                                        .stdout(Stdio::null())
+                                        .stderr(Stdio::null())
+                                        .status();
+                                    let _ = Command::new("pw-link")
+                                        .args([
+                                            "dbx286s_virtual_mic:capture_MONO",
+                                            "alsa_output.pci-0000_05_00.0.pro-output-0:playback_AUX3",
+                                        ])
+                                        .stdout(Stdio::null())
+                                        .stderr(Stdio::null())
+                                        .status();
+                                }
+                                _ => {
+                                    let _ = Command::new("pw-link")
+                                        .args([
+                                            "dbx286s_virtual_mic:capture_FL",
+                                            "alsa_output.pci-0000_05_00.0.pro-output-0:playback_AUX2",
+                                        ])
+                                        .stdout(Stdio::null())
+                                        .stderr(Stdio::null())
+                                        .status();
+                                    let _ = Command::new("pw-link")
+                                        .args([
+                                            "dbx286s_virtual_mic:capture_FR",
+                                            "alsa_output.pci-0000_05_00.0.pro-output-0:playback_AUX3",
+                                        ])
+                                        .stdout(Stdio::null())
+                                        .stderr(Stdio::null())
+                                        .status();
+                                }
+                            }
+                        }
 
                         if backend_mode == VocalDspBackend::CarlaFabFilterRack {
-                            // MODE CARLA / FABFILTER :
-                            // 1) Relie les prises XLR cochées aux entrées de Carla (audio-in1 / audio-in2 ou input_1 / input_2)
+                            let all_inputs = Command::new("pw-link")
+                                .arg("-i")
+                                .output()
+                                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                                .unwrap_or_default();
+                            let all_outputs = Command::new("pw-link")
+                                .arg("-o")
+                                .output()
+                                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                                .unwrap_or_default();
+
+                            let carla_in_ports: Vec<String> = all_inputs
+                                .lines()
+                                .map(str::trim)
+                                .filter(|l| {
+                                    (l.starts_with(&format!("{}:", carla_prefix))
+                                        || l.to_lowercase().starts_with("carla")
+                                        || l.contains("FabFilter"))
+                                        && !l.contains("events-in")
+                                        && !l.contains("midi")
+                                })
+                                .map(String::from)
+                                .collect();
+
+                            let carla_out_ports: Vec<String> = all_outputs
+                                .lines()
+                                .map(str::trim)
+                                .filter(|l| {
+                                    (l.starts_with(&format!("{}:", carla_prefix))
+                                        || l.to_lowercase().starts_with("carla")
+                                        || l.contains("FabFilter"))
+                                        && !l.contains("events-out")
+                                        && !l.contains("midi")
+                                })
+                                .map(String::from)
+                                .collect();
+
+                            if carla_in_ports.is_empty() || carla_out_ports.is_empty() {
+                                continue;
+                            }
+
+                            println!(
+                                "[DEBUG] [CARLA] Ports détectés -> Entrées: {:?} | Sorties: {:?}",
+                                carla_in_ports, carla_out_ports
+                            );
+
                             for (idx, src_port) in ports_clone.iter().enumerate() {
-                                for in_suffix in ["audio-in1", "audio-in2", "input_1", "input_2", "in-left", "in-right"] {
-                                    let should_link = match stereo_mode {
-                                        DbxStereoMode::MonoSingleCh | DbxStereoMode::MonoDualCentered => true,
-                                        DbxStereoMode::StereoTwoXlr => {
-                                            if idx % 2 == 0 {
-                                                in_suffix.ends_with('1') || in_suffix.ends_with("left")
-                                            } else {
-                                                in_suffix.ends_with('2') || in_suffix.ends_with("right")
-                                            }
+                                match stereo_mode {
+                                    DbxStereoMode::MonoSingleCh
+                                    | DbxStereoMode::MonoDualCentered => {
+                                        for c_in in carla_in_ports.iter().take(2) {
+                                            let _ = Command::new("pw-link")
+                                                .args([src_port.as_str(), c_in.as_str()])
+                                                .stdout(Stdio::null())
+                                                .stderr(Stdio::null())
+                                                .status();
                                         }
-                                    };
-                                    if should_link {
-                                        let carla_in = format!("{}:{}", carla_prefix, in_suffix);
+                                    }
+                                    DbxStereoMode::StereoTwoXlr => {
+                                        let target_idx = (idx % 2).min(carla_in_ports.len() - 1);
                                         let _ = Command::new("pw-link")
-                                            .args([src_port.as_str(), carla_in.as_str()])
+                                            .args([
+                                                src_port.as_str(),
+                                                carla_in_ports[target_idx].as_str(),
+                                            ])
                                             .stdout(Stdio::null())
                                             .stderr(Stdio::null())
                                             .status();
                                     }
                                 }
                             }
-                            // 2) Relie les sorties de Carla (audio-out1 / audio-out2) vers notre micro virtuel Discord/OBS
-                            for (out_suffix, dst_port) in [
-                                ("audio-out1", "dbx286s_capture_input:input_FL"),
-                                ("audio-out2", "dbx286s_capture_input:input_FR"),
-                                ("audio-out1", "dbx286s_capture_input:input_MONO"),
-                                ("output_1", "dbx286s_capture_input:input_FL"),
-                                ("output_2", "dbx286s_capture_input:input_FR"),
-                                ("out-left", "dbx286s_capture_input:input_FL"),
-                                ("out-right", "dbx286s_capture_input:input_FR"),
-                            ] {
-                                let carla_out = format!("{}:{}", carla_prefix, out_suffix);
-                                let _ = Command::new("pw-link")
-                                    .args([carla_out.as_str(), dst_port])
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
-                                    .status();
+
+                            if let Some(out_l) = carla_out_ports.first() {
+                                let out_r = carla_out_ports.get(1).unwrap_or(out_l);
+                                match stereo_mode {
+                                    DbxStereoMode::MonoSingleCh => {
+                                        let _ = Command::new("pw-link")
+                                            .args([
+                                                out_l.as_str(),
+                                                "dbx286s_capture_input:input_MONO",
+                                            ])
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null())
+                                            .status();
+                                    }
+                                    _ => {
+                                        let _ = Command::new("pw-link")
+                                            .args([
+                                                out_l.as_str(),
+                                                "dbx286s_capture_input:input_FL",
+                                            ])
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null())
+                                            .status();
+                                        let _ = Command::new("pw-link")
+                                            .args([
+                                                out_r.as_str(),
+                                                "dbx286s_capture_input:input_FR",
+                                            ])
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null())
+                                            .status();
+                                    }
+                                }
                             }
+                            break;
                         } else {
-                            // MODE LADSPA / BUILTIN DIRECT :
                             for (idx, src_port) in ports_clone.iter().enumerate() {
                                 match stereo_mode {
                                     DbxStereoMode::MonoSingleCh => {
@@ -2385,47 +2536,6 @@ context.modules = [
                                 }
                             }
                         }
-
-                        if monitor_to_rme {
-                            match stereo_mode {
-                                DbxStereoMode::MonoSingleCh => {
-                                    let _ = Command::new("pw-link")
-                                        .args([
-                                            "dbx286s_virtual_mic:capture_MONO",
-                                            "rme9652_71_sink:playback_FL",
-                                        ])
-                                        .stdout(Stdio::null())
-                                        .stderr(Stdio::null())
-                                        .status();
-                                    let _ = Command::new("pw-link")
-                                        .args([
-                                            "dbx286s_virtual_mic:capture_MONO",
-                                            "rme9652_71_sink:playback_FR",
-                                        ])
-                                        .stdout(Stdio::null())
-                                        .stderr(Stdio::null())
-                                        .status();
-                                }
-                                _ => {
-                                    let _ = Command::new("pw-link")
-                                        .args([
-                                            "dbx286s_virtual_mic:capture_FL",
-                                            "rme9652_71_sink:playback_FL",
-                                        ])
-                                        .stdout(Stdio::null())
-                                        .stderr(Stdio::null())
-                                        .status();
-                                    let _ = Command::new("pw-link")
-                                        .args([
-                                            "dbx286s_virtual_mic:capture_FR",
-                                            "rme9652_71_sink:playback_FR",
-                                        ])
-                                        .stdout(Stdio::null())
-                                        .stderr(Stdio::null())
-                                        .status();
-                                }
-                            }
-                        }
                     }
                 });
 
@@ -2442,35 +2552,35 @@ context.modules = [
     fn apply_re20_velvet_night_preset(&mut self) {
         println!("[DEBUG] Application du préréglage RE20 'Radio Nocturne / Voix de Velours (65 Hz)'");
         self.cfg.dbx.enabled = true;
-        self.cfg.dbx.preamp_gain_db = 4.0;
+        self.cfg.dbx.preamp_gain_db = 0.0; // Gain neutre 0 dB pour éviter toute saturation/saut de volume
         self.cfg.dbx.highpass_80hz = false;
         self.cfg.dbx.deep_bass_65hz = true;
-        self.cfg.dbx.comp_drive = 6.5;
-        self.cfg.dbx.comp_density = 7.0;
+        self.cfg.dbx.comp_drive = 5.5;
+        self.cfg.dbx.comp_density = 6.0;
         self.cfg.dbx.deesser_freq_hz = 5600.0;
         self.cfg.dbx.deesser_amount = 6.5;
-        self.cfg.dbx.enhancer_lf_detail = 7.5;
+        self.cfg.dbx.enhancer_lf_detail = 6.5;
         self.cfg.dbx.enhancer_hf_detail = 2.0;
         self.cfg.dbx.gate_threshold_db = -48.0;
         self.cfg.dbx.gate_ratio = 2.0;
         self.restart_dbx286s_dsp();
         self.status_msg =
-            "Préréglage RE20 'Radio Nocturne / Voix de Velours (65 Hz)' appliqué !".to_string();
+            "Préréglage RE20 'Radio Nocturne / Voix de Velours (65 Hz)' appliqué en douceur !".to_string();
     }
 
     fn apply_re20_broadcast_us_preset(&mut self) {
         println!("[DEBUG] Application du préréglage RE20 'Podcast Broadcast US'");
         self.cfg.dbx.enabled = true;
-        self.cfg.dbx.preamp_gain_db = 3.0;
+        self.cfg.dbx.preamp_gain_db = 0.0;
         self.cfg.dbx.highpass_80hz = true;
         self.cfg.dbx.deep_bass_65hz = true;
-        self.cfg.dbx.comp_drive = 5.5;
+        self.cfg.dbx.comp_drive = 4.5;
         self.cfg.dbx.comp_density = 5.0;
         self.cfg.dbx.deesser_freq_hz = 6400.0;
         self.cfg.dbx.deesser_amount = 4.5;
-        self.cfg.dbx.enhancer_lf_detail = 6.0;
-        self.cfg.dbx.enhancer_hf_detail = 4.5;
-        self.cfg.dbx.gate_threshold_db = -40.0;
+        self.cfg.dbx.enhancer_lf_detail = 5.5;
+        self.cfg.dbx.enhancer_hf_detail = 4.0;
+        self.cfg.dbx.gate_threshold_db = -42.0;
         self.cfg.dbx.gate_ratio = 3.0;
         self.restart_dbx286s_dsp();
         self.status_msg =
@@ -2875,6 +2985,14 @@ context.modules = [
             }
         }
 
+        // Retour Monitoring Vocal dédié sur PB_3_MON_L (AUX2) et PB_4_MON_R (AUX3)
+        // Contrôlé par son propre fader `monitor_gain_db` (-25 dB par défaut) dans le FPGA !
+        if self.cfg.dbx.enabled && self.cfg.dbx.monitor_to_rme_speakers {
+            let db_mon = (db_front + self.cfg.dbx.monitor_gain_db).clamp(-60.0, -6.0);
+            self.set_matrix_point_db(PB_3_MON_L, OUT_ADAT9_AVG, db_mon);
+            self.set_matrix_point_db(PB_4_MON_R, OUT_ADAT10_AVD, db_mon);
+        }
+
         let db_in = self.cfg.master_db + self.cfg.ada_input_gain_db;
         match self.cfg.ada_input_target {
             AdaInputMonitorTarget::Muted => {}
@@ -2918,12 +3036,12 @@ context.modules = [
 
         if commit_log {
             println!(
-                "[DEBUG] Matrice FPGA appliquée -> Mode={:?}, Master={:.1} dB, Avant={:.1} dB, Arrière={:.1} dB, Entrées ADA={:?}",
+                "[DEBUG] Matrice FPGA appliquée -> Mode={:?}, Master={:.1} dB, Avant={:.1} dB, Arrière={:.1} dB, MonitorVoix={:.1} dB",
                 self.cfg.mode,
                 self.cfg.master_db,
                 self.cfg.master_db + self.cfg.front_trim_db,
                 self.cfg.master_db + self.cfg.rear_trim_db,
-                self.cfg.ada_input_target
+                self.cfg.dbx.monitor_gain_db
             );
             self.save_state();
         }
@@ -3604,9 +3722,6 @@ impl Drop for RmeTotalMixApp {
         if let Some(mut child) = self.sweep_child.take() {
             let _ = child.kill();
         }
-        if let Some(mut child) = self.sweep_aux0_child.take() {
-            let _ = child.kill();
-        }
         if let Some(mut child) = self.eq_dsp_child.take() {
             let _ = child.kill();
         }
@@ -3948,7 +4063,7 @@ impl eframe::App for RmeTotalMixApp {
                             {
                                 self.set_as_default_system_sink();
                             }
-                            if ui.button("🔔 Test Bruit Rose Sécurisé (-20 dB)").clicked() {
+                            if ui.button("🔔 Test Bruit Rose Sécurisé (-22 dB)").clicked() {
                                 self.play_safe_test_tone();
                             }
                             let persistent = Self::is_user_config_installed();
@@ -4299,6 +4414,7 @@ impl eframe::App for RmeTotalMixApp {
                 // -----------------------------------------------------------------
                 ActiveTab::Dbx286sProcessor => {
                     let mut dbx_commit = false;
+                    let mut mon_live = false;
 
                     Self::styled_card_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -4323,10 +4439,28 @@ impl eframe::App for RmeTotalMixApp {
                             dbx_commit |= ui
                                 .checkbox(
                                     &mut self.cfg.dbx.monitor_to_rme_speakers,
-                                    "🎧 Écouter ma voix traitée sur la RME (Monitoring)",
+                                    "🎧 Écouter ma voix sur la RME",
                                 )
                                 .changed();
+
+                            if self.cfg.dbx.monitor_to_rme_speakers {
+                                let r = ui.add(
+                                    egui::Slider::new(
+                                        &mut self.cfg.dbx.monitor_gain_db,
+                                        -48.0..=-6.0,
+                                    )
+                                    .text("Volume Retour (dB)"),
+                                );
+                                mon_live |= r.changed();
+                                if r.drag_stopped() || r.lost_focus() {
+                                    self.save_state();
+                                }
+                            }
                         });
+
+                        if mon_live {
+                            self.apply_routing_matrix(false);
+                        }
 
                         ui.add_space(8.0);
                         ui.separator();
@@ -4372,7 +4506,7 @@ impl eframe::App for RmeTotalMixApp {
                                     ui.horizontal(|ui| {
                                         let carla_btn = egui::Button::new(
                                             egui::RichText::new(
-                                                "🎛 Lancer / Ouvrir Carla (Rack FabFilter RE20)",
+                                                "🎛 Lancer / Ouvrir Carla (PipeWire-JACK forcé)",
                                             )
                                             .strong()
                                             .color(egui::Color32::WHITE),
@@ -4423,7 +4557,7 @@ impl eframe::App for RmeTotalMixApp {
                             } else {
                                 ui.colored_label(
                                     egui::Color32::from_rgb(255, 195, 90),
-                                    "ℹ Plugins LADSPA swh-plugins non trouvés dans LADSPA_PATH (fallback biquads actif). Ajoute pkgs.ladspaPlugins dans NixOS ou passe sur le mode Rack Carla / FabFilter VST3 !",
+                                    "ℹ Plugins LADSPA swh-plugins non trouvés (fallback biquads actif).",
                                 );
                             }
                         }
@@ -4618,7 +4752,7 @@ impl eframe::App for RmeTotalMixApp {
                                         let r = ui.add(
                                             egui::Slider::new(
                                                 &mut self.cfg.dbx.preamp_gain_db,
-                                                -12.0..=24.0,
+                                                -12.0..=12.0,
                                             )
                                             .text("Gain (dB)"),
                                         );
@@ -5001,8 +5135,8 @@ impl eframe::App for RmeTotalMixApp {
                                     .step_by(1.0),
                             );
                             ui.add(
-                                egui::Slider::new(&mut self.cal_level_db, -35.0..=-3.0)
-                                    .text("Niveau Signal (dB)"),
+                                egui::Slider::new(&mut self.cal_level_db, -55.0..=-15.0)
+                                    .text("Niveau Signal Sécurisé (dB)"),
                             );
                             ui.add(
                                 egui::Slider::new(&mut self.cal_fixed_freq_hz, 20.0..=20000.0)
@@ -5014,7 +5148,7 @@ impl eframe::App for RmeTotalMixApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui
-                                .button("▶ Lancer Sweep Manuel (20 Hz -> 20 000 Hz)")
+                                .button("▶ Lancer Sweep Manuel Doux (20 Hz -> 20 000 Hz)")
                                 .clicked()
                             {
                                 self.start_calibration_signal(true);
