@@ -4182,6 +4182,13 @@ impl eframe::App for RmeTotalMixApp {
                             matrix_commit |= ui
                                 .selectable_value(
                                     &mut self.cfg.mode,
+                                    RoutingMode::GamingSpatial,
+                                    "🎮 Mode Jeu (Directionnel Pur + Ambiant Bas)",
+                                )
+                                .changed();
+                            matrix_commit |= ui
+                                .selectable_value(
+                                    &mut self.cfg.mode,
                                     RoutingMode::Surround71,
                                     "7.1 Surround -> Downmix 4.0",
                                 )
@@ -4234,13 +4241,6 @@ impl eframe::App for RmeTotalMixApp {
                                     &mut self.cfg.ada_input_target,
                                     AdaInputMonitorTarget::Direct1To1Adat2,
                                     "-> Direct 1:1 (Out 9..16)",
-                                )
-                                .changed();
-                            matrix_commit |= ui
-                                .selectable_value(
-                                    &mut self.cfg.mode,
-                                    RoutingMode::GamingSpatial,
-                                    "🎮 Mode Jeu (Directionnel Pur + Ambiant Bas)",
                                 )
                                 .changed();
                         });
