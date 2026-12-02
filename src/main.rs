@@ -112,8 +112,17 @@ enum RoutingMode {
     Mono1Xlr,
     Stereo,
     MirrorQuad,
+    GamingSpatial,
     Surround71,
     Cinema71Dcp,
+}
+
+fn default_gaming_ambient_db() -> f32 {
+    -7.5_f32
+}
+
+fn default_gaming_rear_boost_db() -> f32 {
+    0.0_f32
 }
 
 #[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
@@ -410,6 +419,12 @@ struct SavedConfig {
     lfe_mix_db: f32,
     lfe_to_rear: bool,
     side_mix_db: f32,
+    #[serde(default = "default_gaming_ambient_db")]
+    gaming_ambient_db: f32, // Niveau "partout plus bas" des sons non-directionnels (-7.5 dB)
+    #[serde(default = "default_gaming_rear_boost_db")]
+    gaming_rear_boost_db: f32, // Ajustement de précision pour les pas/sons derrière soi
+    #[serde(default = "default_true")]
+    gaming_stereo_upmix_psd: bool, // Extraction matricielle PSD pour les jeux Stéréo 2.0
     ada_input_target: AdaInputMonitorTarget,
     ada_input_gain_db: f32,
     dbx: Dbx286sConfig,
@@ -436,6 +451,9 @@ impl Default for SavedConfig {
             lfe_mix_db: -6.0,
             lfe_to_rear: false,
             side_mix_db: -1.5,
+            gaming_ambient_db: -7.5,
+            gaming_rear_boost_db: 0.0,
+            gaming_stereo_upmix_psd: true,
             ada_input_target: AdaInputMonitorTarget::Muted,
             ada_input_gain_db: 0.0,
             dbx: Dbx286sConfig::default(),
@@ -961,9 +979,15 @@ impl RmeTotalMixApp {
         let rme_sink = Self::ensure_rme_pro_audio_profile();
         let rate_num = self.cfg.clock_rate.as_hz();
 
+        let upmix_props = if self.cfg.gaming_stereo_upmix_psd {
+            r#", "channelmix.upmix": true, "channelmix.upmix-method": "psd", "channelmix.lfe-cutoff": 120, "channelmix.fc-cutoff": 12000, "channelmix.rear-delay": 8.0"#
+        } else {
+            r#", "channelmix.upmix": false"#
+        };
+
         let capture_props = format!(
-            r#"{{"media.class": "Audio/Sink", "node.name": "rme9652_71_sink", "node.description": "RME 9652 Multi-Channel (7.1 / Mirror / DCP)", "audio.rate": {}, "audio.channels": 8, "audio.position": [ "FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR" ]}}"#,
-            rate_num
+            r#"{{"media.class": "Audio/Sink", "node.name": "rme9652_71_sink", "node.description": "RME 9652 Multi-Channel (7.1 / Gaming / Mirror / DCP)", "audio.rate": {}, "audio.channels": 8, "audio.position": [ "FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR" ]{}}}"#,
+            rate_num, upmix_props
         );
 
         let playback_props = if let Some(ref target) = rme_sink {
@@ -2926,6 +2950,57 @@ context.modules = [
                 self.status_msg = "Mode Mirror (Quad 4.0) appliqué".to_string();
             }
 
+            RoutingMode::GamingSpatial => {
+                // 1. SONS DIRECTIONNELS : Isolation stricte dans la direction concernée (0% à l'opposé !)
+                // - Avant Gauche (FL) -> Uniquement Avant Gauche (ADAT 9)
+                self.set_matrix_point_db(PB_9_FL, OUT_ADAT9_AVG, db_front);
+                // - Avant Droite (FR) -> Uniquement Avant Droite (ADAT 10)
+                self.set_matrix_point_db(PB_10_FR, OUT_ADAT10_AVD, db_front);
+
+                // - Arrière Gauche (RL) -> Uniquement Arrière Gauche (ADAT 13)
+                let db_dir_rear = (db_rear + self.cfg.gaming_rear_boost_db).clamp(-60.0, 6.0);
+                self.set_matrix_point_db(PB_13_RL, OUT_ADAT13_ARG, db_dir_rear);
+                // - Arrière Droite (RR) -> Uniquement Arrière Droite (ADAT 14)
+                self.set_matrix_point_db(PB_14_RR, OUT_ADAT14_ARD, db_dir_rear);
+
+                // - Latéral Gauche (SL) -> Uniquement Mur Gauche (AV-G + AR-G, 0% à Droite)
+                let db_side_f = (db_front + self.cfg.side_mix_db - 3.0).clamp(-60.0, 6.0);
+                let db_side_r = (db_dir_rear + self.cfg.side_mix_db - 1.5).clamp(-60.0, 6.0);
+                self.set_matrix_point_db(PB_15_SL, OUT_ADAT9_AVG, db_side_f);
+                self.set_matrix_point_db(PB_15_SL, OUT_ADAT13_ARG, db_side_r);
+
+                // - Latéral Droit (SR) -> Uniquement Mur Droit (AV-D + AR-D, 0% à Gauche)
+                self.set_matrix_point_db(PB_16_SR, OUT_ADAT10_AVD, db_side_f);
+                self.set_matrix_point_db(PB_16_SR, OUT_ADAT14_ARD, db_side_r);
+
+                // 2. SONS NON-DIRECTIONNELS (Centre FC + LFE) -> Diffusés PARTOUT PLUS BAS (sur les 4 enceintes)
+                let db_amb_front = (db_front + self.cfg.gaming_ambient_db).clamp(-60.0, 6.0);
+                let db_amb_rear = (db_rear + self.cfg.gaming_ambient_db - 1.0).clamp(-60.0, 6.0);
+
+                // Canal Central (FC : sons centrés, voix, ambiance non-directionnelle) -> 4 enceintes plus bas
+                self.set_matrix_point_db(PB_11_FC, OUT_ADAT9_AVG, db_amb_front);
+                self.set_matrix_point_db(PB_11_FC, OUT_ADAT10_AVD, db_amb_front);
+                self.set_matrix_point_db(PB_11_FC, OUT_ADAT13_ARG, db_amb_rear);
+                self.set_matrix_point_db(PB_11_FC, OUT_ADAT14_ARD, db_amb_rear);
+
+                // Canal LFE (Basses omnidirectionnelles) -> 4 enceintes plus bas
+                let db_lfe_f = (db_amb_front + self.cfg.lfe_mix_db + 3.0).clamp(-60.0, 6.0);
+                let db_lfe_r = (db_amb_rear + self.cfg.lfe_mix_db + 3.0).clamp(-60.0, 6.0);
+                self.set_matrix_point_db(PB_12_LFE, OUT_ADAT9_AVG, db_lfe_f);
+                self.set_matrix_point_db(PB_12_LFE, OUT_ADAT10_AVD, db_lfe_f);
+                self.set_matrix_point_db(PB_12_LFE, OUT_ADAT13_ARG, db_lfe_r);
+                self.set_matrix_point_db(PB_12_LFE, OUT_ADAT14_ARD, db_lfe_r);
+
+                // Secours PB_1_L / PB_2_R strictement à gauche et à droite (0% croisé)
+                self.set_matrix_point_db(PB_1_L, OUT_ADAT9_AVG, db_front);
+                self.set_matrix_point_db(PB_2_R, OUT_ADAT10_AVD, db_front);
+
+                self.status_msg = format!(
+                    "🎮 Mode Jeu Spatial 4.0 actif : Directionnel isolé par coin | Non-directionnel partout à {:.1} dB",
+                    self.cfg.gaming_ambient_db
+                );
+            }
+
             RoutingMode::Surround71 => {
                 let db_center = db_front + self.cfg.center_mix_db;
                 let db_lfe_front = db_front + self.cfg.lfe_mix_db;
@@ -4161,6 +4236,13 @@ impl eframe::App for RmeTotalMixApp {
                                     "-> Direct 1:1 (Out 9..16)",
                                 )
                                 .changed();
+                            matrix_commit |= ui
+                                .selectable_value(
+                                    &mut self.cfg.mode,
+                                    RoutingMode::GamingSpatial,
+                                    "🎮 Mode Jeu (Directionnel Pur + Ambiant Bas)",
+                                )
+                                .changed();
                         });
                     });
 
@@ -4234,6 +4316,52 @@ impl eframe::App for RmeTotalMixApp {
                                     );
                                     matrix_live |= r.changed();
                                     matrix_commit |= r.drag_stopped() || r.lost_focus();
+                                    ui.end_row();
+                                }
+
+                                if self.cfg.mode == RoutingMode::GamingSpatial {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "🎮 Niveau Non-Directionnel Partout (Centre/Ambiant -> 4.0) :",
+                                        )
+                                        .color(egui::Color32::from_rgb(130, 225, 255)),
+                                    );
+                                    let r = ui.add(
+                                        egui::Slider::new(
+                                            &mut self.cfg.gaming_ambient_db,
+                                            -24.0..=-2.0,
+                                        )
+                                        .suffix(" dB (Partout plus bas)")
+                                        .step_by(0.5),
+                                    );
+                                    matrix_live |= r.changed();
+                                    matrix_commit |= r.drag_stopped() || r.lost_focus();
+                                    ui.end_row();
+
+                                    ui.label("🎮 Précision / Boost Directionnel Arrière (RL / RR) :");
+                                    let r = ui.add(
+                                        egui::Slider::new(
+                                            &mut self.cfg.gaming_rear_boost_db,
+                                            -12.0..=6.0,
+                                        )
+                                        .suffix(" dB")
+                                        .step_by(0.5),
+                                    );
+                                    matrix_live |= r.changed();
+                                    matrix_commit |= r.drag_stopped() || r.lost_focus();
+                                    ui.end_row();
+
+                                    ui.label("🎮 Extraction Directionnelle Stéréo -> 4.0 (PSD) :");
+                                    if ui
+                                        .checkbox(
+                                            &mut self.cfg.gaming_stereo_upmix_psd,
+                                            "Séparer les sons centrés (partout plus bas) des sons G/D sur les jeux Stéréo",
+                                        )
+                                        .changed()
+                                    {
+                                        self.start_runtime_71_sink();
+                                        self.save_state();
+                                    }
                                     ui.end_row();
                                 }
 
