@@ -83,10 +83,6 @@ const PB_1_L: usize = 26;          // AUX0
 const PB_2_R: usize = 27;          // AUX1
 const PB_3_MON_L: usize = 28;      // AUX2 : Canal matériel dédié au retour monitoring vocal
 const PB_4_MON_R: usize = 29;      // AUX3 : Canal matériel dédié au retour monitoring vocal
-const PB_5_GAME_FL: usize = 30;    // AUX4 : Sortie Avant-Gauche du DSP Gaming 4.0
-const PB_6_GAME_FR: usize = 31;    // AUX5 : Sortie Avant-Droite du DSP Gaming 4.0
-const PB_7_GAME_RL: usize = 32;    // AUX6 : Sortie Arrière-Gauche du DSP Gaming 4.0
-const PB_8_GAME_RR: usize = 33;    // AUX7 : Sortie Arrière-Droite du DSP Gaming 4.0
 const PB_9_FL: usize = 34;         // AUX8
 const PB_10_FR: usize = 35;        // AUX9
 const PB_11_FC: usize = 36;        // AUX10
@@ -1255,25 +1251,21 @@ impl RmeTotalMixApp {
         let rme_sink = Self::ensure_rme_pro_audio_profile();
         let rate_num = self.cfg.clock_rate.as_hz();
 
+        // Même audio.position [FL..SR] des DEUX côtés de pw-loopback :
+        // Empêche PipeWire channelmix de sommer FL+FR en MONO lors d'une conversion FL..SR -> AUX8..15 !
         let capture_props = format!(
-            r#"{{"media.class": "Audio/Sink", "node.name": "rme9652_71_sink", "node.description": "RME 9652 Multi-Channel (7.1 / Gaming / Mirror / DCP)", "audio.rate": {}, "audio.channels": 8, "audio.position": [ "FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR" ]}}"#,
+            r#"{{"media.class": "Audio/Sink", "node.name": "rme9652_71_sink", "node.description": "RME 9652 Multi-Channel (7.1 / Mirror / DCP)", "audio.rate": {}, "audio.channels": 8, "audio.position": [ "FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR" ], "stream.dont-remix": true}}"#,
             rate_num
         );
 
-        let playback_props = if let Some(ref target) = rme_sink {
-            format!(
-                r#"{{"node.name": "rme9652_71_playback", "target.object": "{}", "audio.rate": {}, "audio.channels": 8, "audio.position": [ "AUX8", "AUX9", "AUX10", "AUX11", "AUX12", "AUX13", "AUX14", "AUX15" ], "stream.dont-remix": true}}"#,
-                target, rate_num
-            )
-        } else {
-            format!(
-                r#"{{"node.name": "rme9652_71_playback", "audio.rate": {}, "audio.channels": 8, "audio.position": [ "AUX8", "AUX9", "AUX10", "AUX11", "AUX12", "AUX13", "AUX14", "AUX15" ], "stream.dont-remix": true}}"#,
-                rate_num
-            )
-        };
+        let playback_props = format!(
+            r#"{{"node.name": "rme9652_71_playback", "audio.rate": {}, "audio.channels": 8, "audio.position": [ "FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR" ], "node.autoconnect": false, "stream.dont-remix": true}}"#,
+            rate_num
+        );
 
         if let Ok(child) = Command::new("pw-loopback")
             .args([
+                "--channel-map=[ FL FR FC LFE RL RR SL SR ]",
                 "--capture-props",
                 &capture_props,
                 "--playback-props",
@@ -1286,25 +1278,39 @@ impl RmeTotalMixApp {
             self.loopback_child = Some(child);
             self.pw_virtual_rate_hz = rate_num;
 
-            if let Some(target_sink) = rme_sink.clone() {
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(250));
-                    for aux in 8..=15 {
-                        let out_port = format!("rme9652_71_playback:output_AUX{}", aux);
-                        let in_port = format!("{}:playback_AUX{}", target_sink, aux);
+            let target_sink = rme_sink
+                .clone()
+                .unwrap_or_else(|| "alsa_output.pci-0000_05_00.0.pro-output-0".to_string());
+
+            thread::spawn(move || {
+                let map = [
+                    ("output_FL", "playback_AUX8"),
+                    ("output_FR", "playback_AUX9"),
+                    ("output_FC", "playback_AUX10"),
+                    ("output_LFE", "playback_AUX11"),
+                    ("output_RL", "playback_AUX12"),
+                    ("output_RR", "playback_AUX13"),
+                    ("output_SL", "playback_AUX14"),
+                    ("output_SR", "playback_AUX15"),
+                ];
+                for wait_ms in [150_u64, 450_u64] {
+                    thread::sleep(Duration::from_millis(wait_ms));
+                    for (src_port, dst_port) in map {
+                        let out_p = format!("rme9652_71_playback:{}", src_port);
+                        let in_p = format!("{}:{}", target_sink, dst_port);
                         let _ = Command::new("pw-link")
-                            .args([out_port.as_str(), in_port.as_str()])
+                            .args([out_p.as_str(), in_p.as_str()])
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
                             .status();
                     }
-                });
-            }
+                }
+            });
 
             self.ensure_rme_pipewire_sinks_unmuted();
             println!(
-                "[DEBUG] Sink virtuel 7.1 'rme9652_71_sink' démarré à {} Hz vers {:?}",
-                rate_num, rme_sink
+                "[DEBUG] Sink virtuel 7.1 'rme9652_71_sink' démarré en Stéréo/7.1 discret (1:1) à {} Hz",
+                rate_num
             );
         }
     }
@@ -2076,6 +2082,7 @@ impl RmeTotalMixApp {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+
         if !self.cfg.eq_enabled {
             println!("[DEBUG] DSP d'égalisation 8 bandes des sorties désactivé.");
             self.save_state();
@@ -2092,28 +2099,33 @@ impl RmeTotalMixApp {
         let mut nodes_str = String::new();
         let mut links_str = String::new();
 
-        for i in 0..8 {
-            let gain = if b[i].enabled { b[i].gain_db } else { 0.0 };
-            nodes_str.push_str(&format!(
-                r#"                    {{
+        // Deux vraies chaînes indépendantes (Gauche = eq_l_b1..8, Droite = eq_r_b1..8)
+        for ch_prefix in ["eq_l", "eq_r"] {
+            for i in 0..8 {
+                let gain = if b[i].enabled { b[i].gain_db } else { 0.0 };
+                nodes_str.push_str(&format!(
+                    r#"                    {{
                         type    = builtin
-                        name    = eq_b{idx}
+                        name    = {prefix}_b{idx}
                         label   = bq_peaking
                         control = {{ "Freq" = {freq:.1} "Q" = {q:.2} "Gain" = {gain:.2} }}
                     }}
 "#,
-                idx = i + 1,
-                freq = b[i].freq_hz,
-                q = b[i].q,
-                gain = gain
-            ));
-            if i < 7 {
-                links_str.push_str(&format!(
-                    r#"                    {{ output = "eq_b{}:Out" input = "eq_b{}:In" }}
-"#,
-                    i + 1,
-                    i + 2
+                    prefix = ch_prefix,
+                    idx = i + 1,
+                    freq = b[i].freq_hz,
+                    q = b[i].q,
+                    gain = gain
                 ));
+                if i < 7 {
+                    links_str.push_str(&format!(
+                        r#"                    {{ output = "{prefix}_b{}:Out" input = "{prefix}_b{}:In" }}
+"#,
+                        i + 1,
+                        i + 2,
+                        prefix = ch_prefix
+                    ));
+                }
             }
         }
 
@@ -2147,6 +2159,8 @@ context.modules = [
 {nodes_str}                ]
                 links = [
 {links_str}                ]
+                inputs  = [ "eq_l_b1:In"  "eq_r_b1:In" ]
+                outputs = [ "eq_l_b8:Out" "eq_r_b8:Out" ]
             }}
             audio.rate     = {rate_num}
             audio.channels = 2
@@ -2178,7 +2192,7 @@ context.modules = [
             {
                 self.eq_dsp_child = Some(child);
                 println!(
-                    "[DEBUG] DSP d'égalisation 8 bandes 'rme9652_calibrated_eq_sink' actif à {} Hz.",
+                    "[DEBUG] DSP d'égalisation 8 bandes Stéréo 'rme9652_calibrated_eq_sink' actif à {} Hz.",
                     rate_num
                 );
             }
@@ -3236,33 +3250,49 @@ context.modules = [
             }
 
             RoutingMode::GamingSpatial => {
-                // En Mode Jeu, l'arrière n'est PAS pénalisé par rear_trim_db (-2.4 dB) :
-                // il part de db_front + gaming_rear_boost_db (+4.0 dB par défaut) !
-                let db_game_rear = (db_front + self.cfg.gaming_rear_boost_db).clamp(-60.0, 6.0);
-                let db_amb_f = (db_front + self.cfg.gaming_ambient_db).clamp(-60.0, 6.0);
-                let db_amb_r = (db_game_rear + self.cfg.gaming_ambient_db).clamp(-60.0, 6.0);
+                // 1. Calcul 100% INDÉPENDANT de l'Avant (db_front) et de l'Arrière (db_rear) :
+                //    Baisser le Trim Avant ne baissera PLUS JAMAIS le son à l'arrière !
+                let db_dir_rear = (db_rear + self.cfg.gaming_rear_boost_db).clamp(-60.0, 6.0);
+                let db_amb_front = (db_front + self.cfg.gaming_ambient_db).clamp(-60.0, 6.0);
+                let db_amb_rear = (db_dir_rear + self.cfg.gaming_ambient_db).clamp(-60.0, 6.0);
 
-                // 1. Les 4 canaux discrets générés par le DSP Gaming Actif (AUX4..AUX7 = PB_5..PB_8)
-                //    0% de miroir entre Avant (PB_5/6) et Arrière (PB_7/8) !
-                self.set_matrix_point_db(PB_5_GAME_FL, OUT_ADAT9_AVG, db_front);
-                self.set_matrix_point_db(PB_6_GAME_FR, OUT_ADAT10_AVD, db_front);
-                self.set_matrix_point_db(PB_7_GAME_RL, OUT_ADAT13_ARG, db_game_rear);
-                self.set_matrix_point_db(PB_8_GAME_RR, OUT_ADAT14_ARD, db_game_rear);
+                // 2. JEUX STÉRÉO / NON-DIRECTIONNELS (ex: Roblox / Sober sur FL & FR) :
+                //    Comportement Mirror Quad 4.0 propre (Gauche -> AV-G + AR-G, Droite -> AV-D + AR-D, 0% côté opposé)
+                //    Si gaming_ambient_db = 0 dB -> identique au Mirror Quad ; si < 0 dB -> arrière plus doux sur le stéréo
+                self.set_matrix_point_db(PB_9_FL, OUT_ADAT9_AVG, db_front);
+                self.set_matrix_point_db(PB_10_FR, OUT_ADAT10_AVD, db_front);
+                self.set_matrix_point_db(PB_9_FL, OUT_ADAT13_ARG, db_amb_rear);
+                self.set_matrix_point_db(PB_10_FR, OUT_ADAT14_ARD, db_amb_rear);
 
-                // 2. Support simultané des jeux 7.1 natifs (RL/RR/SL/SR/FC/LFE sur AUX10..AUX15)
-                self.set_matrix_point_db(PB_13_RL, OUT_ADAT13_ARG, db_game_rear);
-                self.set_matrix_point_db(PB_14_RR, OUT_ADAT14_ARD, db_game_rear);
-                self.set_matrix_point_db(PB_15_SL, OUT_ADAT13_ARG, db_game_rear);
-                self.set_matrix_point_db(PB_16_SR, OUT_ADAT14_ARD, db_game_rear);
+                self.set_matrix_point_db(PB_1_L, OUT_ADAT9_AVG, db_front);
+                self.set_matrix_point_db(PB_2_R, OUT_ADAT10_AVD, db_front);
+                self.set_matrix_point_db(PB_1_L, OUT_ADAT13_ARG, db_amb_rear);
+                self.set_matrix_point_db(PB_2_R, OUT_ADAT14_ARD, db_amb_rear);
 
-                self.set_matrix_point_db(PB_11_FC, OUT_ADAT9_AVG, db_amb_f);
-                self.set_matrix_point_db(PB_11_FC, OUT_ADAT10_AVD, db_amb_f);
-                self.set_matrix_point_db(PB_11_FC, OUT_ADAT13_ARG, db_amb_r);
-                self.set_matrix_point_db(PB_11_FC, OUT_ADAT14_ARD, db_amb_r);
+                // 3. SONS NON-DIRECTIONNELS 5.1 / 7.1 (Centre FC + Basses LFE) -> PARTOUT PLUS BAS (sur les 4 enceintes)
+                self.set_matrix_point_db(PB_11_FC, OUT_ADAT9_AVG, db_amb_front);
+                self.set_matrix_point_db(PB_11_FC, OUT_ADAT10_AVD, db_amb_front);
+                self.set_matrix_point_db(PB_11_FC, OUT_ADAT13_ARG, db_amb_rear);
+                self.set_matrix_point_db(PB_11_FC, OUT_ADAT14_ARD, db_amb_rear);
+
+                let db_lfe_f = (db_amb_front + self.cfg.lfe_mix_db + 3.0).clamp(-60.0, 6.0);
+                let db_lfe_r = (db_amb_rear + self.cfg.lfe_mix_db + 3.0).clamp(-60.0, 6.0);
+                self.set_matrix_point_db(PB_12_LFE, OUT_ADAT9_AVG, db_lfe_f);
+                self.set_matrix_point_db(PB_12_LFE, OUT_ADAT10_AVD, db_lfe_f);
+                self.set_matrix_point_db(PB_12_LFE, OUT_ADAT13_ARG, db_lfe_r);
+                self.set_matrix_point_db(PB_12_LFE, OUT_ADAT14_ARD, db_lfe_r);
+
+                // 4. SONS DIRECTIONNELS ARRIÈRE & LATÉRAUX 5.1 / 7.1 (RL, RR, SL, SR) :
+                //    100% dans le coin arrière concerné (0% à l'Avant, 0% dans le côté opposé)
+                self.set_matrix_point_db(PB_13_RL, OUT_ADAT13_ARG, db_dir_rear);
+                self.set_matrix_point_db(PB_14_RR, OUT_ADAT14_ARD, db_dir_rear);
+                let db_side_r = (db_dir_rear + self.cfg.side_mix_db).clamp(-60.0, 6.0);
+                self.set_matrix_point_db(PB_15_SL, OUT_ADAT13_ARG, db_side_r);
+                self.set_matrix_point_db(PB_16_SR, OUT_ADAT14_ARD, db_side_r);
 
                 self.status_msg = format!(
-                    "🎮 Mode Jeu Actif 4.0 (Zéro Miroir) : Arrière boosté à {:+.1} dB | Non-directionnel partout à {:.1} dB",
-                    self.cfg.gaming_rear_boost_db, self.cfg.gaming_ambient_db
+                    "🎮 Mode Jeu FPGA 4.0 : Avant={:.1} dB | Arrière={:.1} dB | Non-directionnel={:.1} dB",
+                    db_front, db_dir_rear, self.cfg.gaming_ambient_db
                 );
             }
 
@@ -4445,14 +4475,13 @@ impl eframe::App for RmeTotalMixApp {
                                     "Mirror (Quad 4.0 -> Avant + Arrière)",
                                 )
                                 .changed();
-                            "#
                             matrix_commit |= ui
                                 .selectable_value(
                                     &mut self.cfg.mode,
                                     RoutingMode::GamingSpatial,
                                     "🎮 Mode Jeu (Directionnel Pur + Ambiant Bas)",
                                 )
-                                .changed();"#
+                                .changed();
                             matrix_commit |= ui
                                 .selectable_value(
                                     &mut self.cfg.mode,
@@ -4586,19 +4615,19 @@ impl eframe::App for RmeTotalMixApp {
                                     ui.end_row();
                                 }
 
-                                if self.cfg.mode == RoutingMode::GamingSpatial {
+if self.cfg.mode == RoutingMode::GamingSpatial {
                                     ui.label(
                                         egui::RichText::new(
-                                            "🎮 Niveau Non-Directionnel Partout (Musique/Ambiant -> 4.0) :",
+                                            "🎮 Atténuation Non-Directionnel / Miroir Arrière (0 dB = Miroir 100%) :",
                                         )
                                         .color(egui::Color32::from_rgb(130, 225, 255)),
                                     );
                                     let r = ui.add(
                                         egui::Slider::new(
                                             &mut self.cfg.gaming_ambient_db,
-                                            -24.0..=0.0,
+                                            -18.0..=0.0,
                                         )
-                                        .suffix(" dB (Partout plus bas)")
+                                        .suffix(" dB")
                                         .step_by(0.5),
                                     );
                                     matrix_live |= r.changed();
@@ -4607,7 +4636,7 @@ impl eframe::App for RmeTotalMixApp {
 
                                     ui.label(
                                         egui::RichText::new(
-                                            "🎮 Puissance / Boost Enceintes Arrière (ADAT 13/14) :",
+                                            "🎮 Boost Directionnel Arrière (ADAT 13/14) :",
                                         )
                                         .strong()
                                         .color(egui::Color32::from_rgb(110, 245, 150)),
@@ -4619,19 +4648,6 @@ impl eframe::App for RmeTotalMixApp {
                                         )
                                         .suffix(" dB")
                                         .step_by(0.5),
-                                    );
-                                    matrix_live |= r.changed();
-                                    matrix_commit |= r.drag_stopped() || r.lost_focus();
-                                    ui.end_row();
-
-                                    ui.label("🎮 Bascule Directionnelle Avant <-> Arrière (Anti-Miroir) :");
-                                    let r = ui.add(
-                                        egui::Slider::new(
-                                            &mut self.cfg.gaming_rear_bias,
-                                            -1.0..=1.0,
-                                        )
-                                        .text("(-1 = Avant | +1 = Arrière)")
-                                        .step_by(0.05),
                                     );
                                     matrix_live |= r.changed();
                                     matrix_commit |= r.drag_stopped() || r.lost_focus();
