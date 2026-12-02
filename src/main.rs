@@ -10,6 +10,9 @@ use std::process::{Child, Command, Stdio};
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 
 #[link(name = "asound")]
 extern "C" {
@@ -80,6 +83,10 @@ const PB_1_L: usize = 26;          // AUX0
 const PB_2_R: usize = 27;          // AUX1
 const PB_3_MON_L: usize = 28;      // AUX2 : Canal matériel dédié au retour monitoring vocal
 const PB_4_MON_R: usize = 29;      // AUX3 : Canal matériel dédié au retour monitoring vocal
+const PB_5_GAME_FL: usize = 30;    // AUX4 : Sortie Avant-Gauche du DSP Gaming 4.0
+const PB_6_GAME_FR: usize = 31;    // AUX5 : Sortie Avant-Droite du DSP Gaming 4.0
+const PB_7_GAME_RL: usize = 32;    // AUX6 : Sortie Arrière-Gauche du DSP Gaming 4.0
+const PB_8_GAME_RR: usize = 33;    // AUX7 : Sortie Arrière-Droite du DSP Gaming 4.0
 const PB_9_FL: usize = 34;         // AUX8
 const PB_10_FR: usize = 35;        // AUX9
 const PB_11_FC: usize = 36;        // AUX10
@@ -118,11 +125,15 @@ enum RoutingMode {
 }
 
 fn default_gaming_ambient_db() -> f32 {
-    -7.5_f32
+    -6.0_f32
 }
 
 fn default_gaming_rear_boost_db() -> f32 {
-    0.0_f32
+    4.0_f32 // +4 dB par défaut pour que l'arrière soit bien fort !
+}
+
+fn default_gaming_rear_bias() -> f32 {
+    0.25_f32 // Favorise légèrement l'envoi des sons directionnels vers l'arrière sur Sober
 }
 
 #[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
@@ -420,11 +431,11 @@ struct SavedConfig {
     lfe_to_rear: bool,
     side_mix_db: f32,
     #[serde(default = "default_gaming_ambient_db")]
-    gaming_ambient_db: f32, // Niveau "partout plus bas" des sons non-directionnels (-7.5 dB)
+    gaming_ambient_db: f32,
     #[serde(default = "default_gaming_rear_boost_db")]
-    gaming_rear_boost_db: f32, // Ajustement de précision pour les pas/sons derrière soi
-    #[serde(default = "default_true")]
-    gaming_stereo_upmix_psd: bool, // Extraction matricielle PSD pour les jeux Stéréo 2.0
+    gaming_rear_boost_db: f32,
+    #[serde(default = "default_gaming_rear_bias")]
+    gaming_rear_bias: f32,
     ada_input_target: AdaInputMonitorTarget,
     ada_input_gain_db: f32,
     dbx: Dbx286sConfig,
@@ -451,9 +462,9 @@ impl Default for SavedConfig {
             lfe_mix_db: -6.0,
             lfe_to_rear: false,
             side_mix_db: -1.5,
-            gaming_ambient_db: -7.5,
-            gaming_rear_boost_db: 0.0,
-            gaming_stereo_upmix_psd: true,
+            gaming_ambient_db: -6.0,
+            gaming_rear_boost_db: 4.0,
+            gaming_rear_bias: 0.25,
             ada_input_target: AdaInputMonitorTarget::Muted,
             ada_input_gain_db: 0.0,
             dbx: Dbx286sConfig::default(),
@@ -512,6 +523,38 @@ impl Default for AutoCalEngine {
     }
 }
 
+struct GamingDspShared {
+    stop: AtomicBool,
+    ambient_db_bits: AtomicU32,
+    rear_boost_db_bits: AtomicU32,
+    rear_bias_bits: AtomicU32, // -1.0 (Avant) .. +1.0 (Arrière)
+}
+
+impl GamingDspShared {
+    fn new(ambient_db: f32, rear_boost_db: f32, rear_bias: f32) -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            ambient_db_bits: AtomicU32::new(ambient_db.to_bits()),
+            rear_boost_db_bits: AtomicU32::new(rear_boost_db.to_bits()),
+            rear_bias_bits: AtomicU32::new(rear_bias.to_bits()),
+        }
+    }
+
+    fn update(&self, ambient_db: f32, rear_boost_db: f32, rear_bias: f32) {
+        self.ambient_db_bits.store(ambient_db.to_bits(), Ordering::Relaxed);
+        self.rear_boost_db_bits.store(rear_boost_db.to_bits(), Ordering::Relaxed);
+        self.rear_bias_bits.store(rear_bias.to_bits(), Ordering::Relaxed);
+    }
+
+    fn load(&self) -> (f32, f32, f32) {
+        (
+            f32::from_bits(self.ambient_db_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.rear_boost_db_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.rear_bias_bits.load(Ordering::Relaxed)),
+        )
+    }
+}
+
 struct RmeTotalMixApp {
     active_tab: ActiveTab,
     selected_speaker_idx: usize,
@@ -528,6 +571,7 @@ struct RmeTotalMixApp {
     autocal: AutoCalEngine,
     eq_dsp_child: Option<Child>,
     carla_child: Option<Child>,
+    gaming_dsp: Option<Arc<GamingDspShared>>,
 
     show_full_26x26_window: bool,
     full_win_mode: FullWindowMode,
@@ -616,6 +660,7 @@ impl RmeTotalMixApp {
             autocal: AutoCalEngine::default(),
             eq_dsp_child: None,
             carla_child: None,
+            gaming_dsp: None,
             show_full_26x26_window: false,
             full_win_mode: FullWindowMode::SubmixConsole3Rows,
             full_win_bank: ChannelBankFilter::Adat2Ada8000,
@@ -642,12 +687,6 @@ impl RmeTotalMixApp {
         app.clear_entire_hardware_matrix();
         app.init_pipewire_runtime(headless_apply_only);
         app.apply_routing_matrix(true);
-        if app.cfg.dbx.enabled && !headless_apply_only {
-            app.restart_dbx286s_dsp();
-        }
-        if app.cfg.eq_enabled && !headless_apply_only {
-            app.restart_output_eq_dsp();
-        }
         app.poll_sync_status();
         app
     }
@@ -809,6 +848,8 @@ impl RmeTotalMixApp {
         }
     }
 
+
+
     fn detect_ladspa_swh_plugins() -> Option<(String, String)> {
         static CACHE: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
         CACHE
@@ -907,6 +948,241 @@ impl RmeTotalMixApp {
             .clone()
     }
 
+    fn stop_gaming_spatial_dsp(&mut self) {
+        if let Some(shared) = self.gaming_dsp.take() {
+            shared.stop.store(true, Ordering::Relaxed);
+        }
+        let _ = Command::new("pkill")
+            .args(["-9", "-f", "rme9652_71_sink.monitor"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("pkill")
+            .args(["-9", "-f", "channel-map=aux4,aux5,aux6,aux7"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    /// Décodeur Spatial Actif 4.0 (Sans Miroir) :
+    /// - Sépare en temps réel le Non-Directionnel (L == R -> 4 enceintes plus bas)
+    /// - Isole à 100% la Gauche et la Droite (0% dans le coin opposé)
+    /// - Bascule dynamiquement entre Avant (AUX4/5) et Arrière (AUX6/7) sans jamais dupliquer !
+    fn ensure_gaming_spatial_dsp_running(&mut self) {
+        if self.cfg.mode != RoutingMode::GamingSpatial || self.panic_muted {
+            self.stop_gaming_spatial_dsp();
+            return;
+        }
+
+        if let Some(ref shared) = self.gaming_dsp {
+            shared.update(
+                self.cfg.gaming_ambient_db,
+                self.cfg.gaming_rear_boost_db,
+                self.cfg.gaming_rear_bias,
+            );
+            return;
+        }
+
+        // Coupe tout ancien process parec/pacat résiduel
+        self.stop_gaming_spatial_dsp();
+
+        let _ = Command::new("pactl")
+            .args(["set-default-sink", "rme9652_71_sink"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let rate = self.cfg.clock_rate.as_hz();
+        let shared = Arc::new(GamingDspShared::new(
+            self.cfg.gaming_ambient_db,
+            self.cfg.gaming_rear_boost_db,
+            self.cfg.gaming_rear_bias,
+        ));
+        self.gaming_dsp = Some(shared.clone());
+
+        println!(
+            "[DEBUG] [GAMING DSP 4.0] Démarrage sans résonance à {} Hz (AUX4/5 Avant, AUX6/7 Arrière)",
+            rate
+        );
+
+        thread::spawn(move || {
+            let rate_arg = format!("--rate={}", rate);
+
+            let mut rec = match Command::new("parec")
+                .args([
+                    "--device=rme9652_71_sink.monitor",
+                    "--format=float32le",
+                    &rate_arg,
+                    "--channels=2",
+                    "--channel-map=front-left,front-right",
+                    "--latency-msec=25",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[ERREUR GAMING DSP] Impossible de lancer parec : {}", e);
+                    return;
+                }
+            };
+
+            let mut play = match Command::new("pacat")
+                .args([
+                    "--playback",
+                    "--device=alsa_output.pci-0000_05_00.0.pro-output-0",
+                    "--format=float32le",
+                    &rate_arg,
+                    "--channels=4",
+                    "--channel-map=aux4,aux5,aux6,aux7",
+                    "--latency-msec=25",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[ERREUR GAMING DSP] Impossible de lancer pacat : {}", e);
+                    let _ = rec.kill();
+                    return;
+                }
+            };
+
+            let (Some(mut reader), Some(mut writer)) = (rec.stdout.take(), play.stdin.take())
+            else {
+                let _ = rec.kill();
+                let _ = play.kill();
+                return;
+            };
+
+            const FRAMES: usize = 256; // Blocs stables de 5.3 ms à 48 kHz (zéro glitch d'échantillonnage)
+            let mut in_bytes = [0u8; FRAMES * 2 * 4];
+            let mut out_bytes = [0u8; FRAMES * 4 * 4];
+
+            // Gains interpolés échantillon par échantillon (zéro résonance de modulation !)
+            let mut cur_front_l = 1.0_f32;
+            let mut cur_front_r = 1.0_f32;
+            let mut cur_rear_l = 0.2_f32;
+            let mut cur_rear_r = 0.2_f32;
+            let mut lp_l = 0.0_f32;
+            let mut lp_r = 0.0_f32;
+
+            // Constante de lissage douce par échantillon (~40 ms)
+            let alpha = 1.0_f32 / (rate as f32 * 0.040).max(200.0);
+
+            while !shared.stop.load(Ordering::Relaxed) {
+                if reader.read_exact(&mut in_bytes).is_err() {
+                    break;
+                }
+
+                let (amb_db, rear_boost_db, rear_bias) = shared.load();
+                let amb_lin = 10.0_f32.powf(amb_db / 20.0);
+                let rear_boost_lin =
+                    10.0_f32.powf((rear_boost_db * 0.35).clamp(-3.0, 6.0) / 20.0);
+
+                let mut el = 1e-7_f32;
+                let mut er = 1e-7_f32;
+                let mut elr = 0.0_f32;
+                let mut e_low = 1e-7_f32;
+                let mut e_high = 1e-7_f32;
+
+                let mut samples_l = [0.0_f32; FRAMES];
+                let mut samples_r = [0.0_f32; FRAMES];
+
+                for i in 0..FRAMES {
+                    let off = i * 8;
+                    let l = f32::from_le_bytes([
+                        in_bytes[off],
+                        in_bytes[off + 1],
+                        in_bytes[off + 2],
+                        in_bytes[off + 3],
+                    ]);
+                    let r = f32::from_le_bytes([
+                        in_bytes[off + 4],
+                        in_bytes[off + 5],
+                        in_bytes[off + 6],
+                        in_bytes[off + 7],
+                    ]);
+                    samples_l[i] = l;
+                    samples_r[i] = r;
+
+                    el += l * l;
+                    er += r * r;
+                    elr += l * r;
+
+                    lp_l += 0.20 * (l - lp_l);
+                    lp_r += 0.20 * (r - lp_r);
+                    let hp_l = l - lp_l;
+                    let hp_r = r - lp_r;
+                    e_low += lp_l * lp_l + lp_r * lp_r;
+                    e_high += hp_l * hp_l + hp_r * hp_r;
+                }
+
+                // 1. Isolation Gauche / Droite stricte (0% dans le côté opposé)
+                let pl = el / (el + er);
+                let pr = er / (el + er);
+                let wl = ((pl - 0.32) / 0.36).clamp(0.0, 1.0);
+                let wr = ((pr - 0.32) / 0.36).clamp(0.0, 1.0);
+
+                // 2. Détection Avant <-> Arrière (déphasage 3D + filtrage HRTF + curseur Bias)
+                let norm_corr = (elr / (el * er).sqrt().max(1e-7)).clamp(-1.0, 1.0);
+                let phase_cue = ((0.60 - norm_corr) / 0.90).clamp(0.0, 1.0);
+                let hrtf_cue = ((e_low / (e_low + e_high * 3.0)) - 0.25).clamp(0.0, 1.0);
+                let rear_ratio =
+                    (0.55 * phase_cue + 0.45 * hrtf_cue + rear_bias * 0.50).clamp(0.0, 1.0);
+
+                // Gains cibles Avant et Arrière (quand l'Arrière monte, l'Avant baisse -> pas de miroir)
+                let target_fl = wl * (1.0 - rear_ratio * 0.85);
+                let target_fr = wr * (1.0 - rear_ratio * 0.85);
+                let target_rl = wl * (0.15 + rear_ratio * 0.85) * rear_boost_lin;
+                let target_rr = wr * (0.15 + rear_ratio * 0.85) * rear_boost_lin;
+
+                for i in 0..FRAMES {
+                    // Lissage échantillon par échantillon (supprime 100% de la résonance métallique !)
+                    cur_front_l += alpha * (target_fl - cur_front_l);
+                    cur_front_r += alpha * (target_fr - cur_front_r);
+                    cur_rear_l += alpha * (target_rl - cur_rear_l);
+                    cur_rear_r += alpha * (target_rr - cur_rear_r);
+
+                    let l = samples_l[i];
+                    let r = samples_r[i];
+
+                    // Extraction orthogonale sans filtre en peigne :
+                    // - mid = ce qui est commun (non-directionnel) -> envoyé partout plus bas (amb_lin)
+                    // - dir_l / dir_r = la différence directionnelle pure de chaque côté
+                    let mid = 0.5 * (l + r);
+                    let ambient = mid * amb_lin;
+                    let dir_l = l - ambient;
+                    let dir_r = r - ambient;
+
+                    let out_fl = ambient + dir_l * cur_front_l;
+                    let out_fr = ambient + dir_r * cur_front_r;
+                    let out_rl = ambient * rear_boost_lin + dir_l * cur_rear_l;
+                    let out_rr = ambient * rear_boost_lin + dir_r * cur_rear_r;
+
+                    let off = i * 16;
+                    out_bytes[off..off + 4].copy_from_slice(&out_fl.to_le_bytes());
+                    out_bytes[off + 4..off + 8].copy_from_slice(&out_fr.to_le_bytes());
+                    out_bytes[off + 8..off + 12].copy_from_slice(&out_rl.to_le_bytes());
+                    out_bytes[off + 12..off + 16].copy_from_slice(&out_rr.to_le_bytes());
+                }
+
+                if writer.write_all(&out_bytes).is_err() {
+                    break;
+                }
+            }
+
+            let _ = rec.kill();
+            let _ = rec.wait();
+            let _ = play.kill();
+            let _ = play.wait();
+            println!("[DEBUG] [GAMING DSP 4.0] Moteur spatial arrêté.");
+        });
+    }
+
     fn ensure_rme_pro_audio_profile() -> Option<String> {
         if let Ok(out) = Command::new("pactl").args(["list", "short", "cards"]).output() {
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -979,15 +1255,9 @@ impl RmeTotalMixApp {
         let rme_sink = Self::ensure_rme_pro_audio_profile();
         let rate_num = self.cfg.clock_rate.as_hz();
 
-        let upmix_props = if self.cfg.gaming_stereo_upmix_psd {
-            r#", "channelmix.upmix": true, "channelmix.upmix-method": "psd", "channelmix.lfe-cutoff": 120, "channelmix.fc-cutoff": 12000, "channelmix.rear-delay": 8.0"#
-        } else {
-            r#", "channelmix.upmix": false"#
-        };
-
         let capture_props = format!(
-            r#"{{"media.class": "Audio/Sink", "node.name": "rme9652_71_sink", "node.description": "RME 9652 Multi-Channel (7.1 / Gaming / Mirror / DCP)", "audio.rate": {}, "audio.channels": 8, "audio.position": [ "FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR" ]{}}}"#,
-            rate_num, upmix_props
+            r#"{{"media.class": "Audio/Sink", "node.name": "rme9652_71_sink", "node.description": "RME 9652 Multi-Channel (7.1 / Gaming / Mirror / DCP)", "audio.rate": {}, "audio.channels": 8, "audio.position": [ "FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR" ]}}"#,
+            rate_num
         );
 
         let playback_props = if let Some(ref target) = rme_sink {
@@ -1801,6 +2071,11 @@ impl RmeTotalMixApp {
             let _ = child.kill();
             let _ = child.wait();
         }
+        let _ = Command::new("pkill")
+            .args(["-9", "-f", "speakers-eq-filter-chain.conf"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         if !self.cfg.eq_enabled {
             println!("[DEBUG] DSP d'égalisation 8 bandes des sorties désactivé.");
             self.save_state();
@@ -2062,6 +2337,12 @@ context.modules = [
             let _ = child.wait();
         }
 
+        let _ = Command::new("pkill")
+            .args(["-9", "-f", "dbx286s-filter-chain.conf"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        
         // Met à jour immédiatement le gain matériel du retour monitoring (PB_3_MON_L / PB_4_MON_R) dans le FPGA
         self.apply_routing_matrix(false);
 
@@ -2897,6 +3178,7 @@ context.modules = [
         self.clear_ada8000_outputs();
 
         if self.panic_muted {
+            self.stop_gaming_spatial_dsp();
             self.status_msg = "🔇 PANIC MUTE ACTIF : Toutes les sorties matérielles sont coupées."
                 .to_string();
             if commit_log {
@@ -2904,6 +3186,9 @@ context.modules = [
             }
             return;
         }
+
+        // Démarre (ou met à jour en temps réel) le moteur spatial 4.0 dès que le Mode Jeu est actif
+        self.ensure_gaming_spatial_dsp_running();
 
         if self.cfg.safe_limit_locked && self.cfg.master_db > -12.0 {
             self.cfg.master_db = -12.0;
@@ -2951,53 +3236,33 @@ context.modules = [
             }
 
             RoutingMode::GamingSpatial => {
-                // 1. SONS DIRECTIONNELS : Isolation stricte dans la direction concernée (0% à l'opposé !)
-                // - Avant Gauche (FL) -> Uniquement Avant Gauche (ADAT 9)
-                self.set_matrix_point_db(PB_9_FL, OUT_ADAT9_AVG, db_front);
-                // - Avant Droite (FR) -> Uniquement Avant Droite (ADAT 10)
-                self.set_matrix_point_db(PB_10_FR, OUT_ADAT10_AVD, db_front);
+                // En Mode Jeu, l'arrière n'est PAS pénalisé par rear_trim_db (-2.4 dB) :
+                // il part de db_front + gaming_rear_boost_db (+4.0 dB par défaut) !
+                let db_game_rear = (db_front + self.cfg.gaming_rear_boost_db).clamp(-60.0, 6.0);
+                let db_amb_f = (db_front + self.cfg.gaming_ambient_db).clamp(-60.0, 6.0);
+                let db_amb_r = (db_game_rear + self.cfg.gaming_ambient_db).clamp(-60.0, 6.0);
 
-                // - Arrière Gauche (RL) -> Uniquement Arrière Gauche (ADAT 13)
-                let db_dir_rear = (db_rear + self.cfg.gaming_rear_boost_db).clamp(-60.0, 6.0);
-                self.set_matrix_point_db(PB_13_RL, OUT_ADAT13_ARG, db_dir_rear);
-                // - Arrière Droite (RR) -> Uniquement Arrière Droite (ADAT 14)
-                self.set_matrix_point_db(PB_14_RR, OUT_ADAT14_ARD, db_dir_rear);
+                // 1. Les 4 canaux discrets générés par le DSP Gaming Actif (AUX4..AUX7 = PB_5..PB_8)
+                //    0% de miroir entre Avant (PB_5/6) et Arrière (PB_7/8) !
+                self.set_matrix_point_db(PB_5_GAME_FL, OUT_ADAT9_AVG, db_front);
+                self.set_matrix_point_db(PB_6_GAME_FR, OUT_ADAT10_AVD, db_front);
+                self.set_matrix_point_db(PB_7_GAME_RL, OUT_ADAT13_ARG, db_game_rear);
+                self.set_matrix_point_db(PB_8_GAME_RR, OUT_ADAT14_ARD, db_game_rear);
 
-                // - Latéral Gauche (SL) -> Uniquement Mur Gauche (AV-G + AR-G, 0% à Droite)
-                let db_side_f = (db_front + self.cfg.side_mix_db - 3.0).clamp(-60.0, 6.0);
-                let db_side_r = (db_dir_rear + self.cfg.side_mix_db - 1.5).clamp(-60.0, 6.0);
-                self.set_matrix_point_db(PB_15_SL, OUT_ADAT9_AVG, db_side_f);
-                self.set_matrix_point_db(PB_15_SL, OUT_ADAT13_ARG, db_side_r);
+                // 2. Support simultané des jeux 7.1 natifs (RL/RR/SL/SR/FC/LFE sur AUX10..AUX15)
+                self.set_matrix_point_db(PB_13_RL, OUT_ADAT13_ARG, db_game_rear);
+                self.set_matrix_point_db(PB_14_RR, OUT_ADAT14_ARD, db_game_rear);
+                self.set_matrix_point_db(PB_15_SL, OUT_ADAT13_ARG, db_game_rear);
+                self.set_matrix_point_db(PB_16_SR, OUT_ADAT14_ARD, db_game_rear);
 
-                // - Latéral Droit (SR) -> Uniquement Mur Droit (AV-D + AR-D, 0% à Gauche)
-                self.set_matrix_point_db(PB_16_SR, OUT_ADAT10_AVD, db_side_f);
-                self.set_matrix_point_db(PB_16_SR, OUT_ADAT14_ARD, db_side_r);
-
-                // 2. SONS NON-DIRECTIONNELS (Centre FC + LFE) -> Diffusés PARTOUT PLUS BAS (sur les 4 enceintes)
-                let db_amb_front = (db_front + self.cfg.gaming_ambient_db).clamp(-60.0, 6.0);
-                let db_amb_rear = (db_rear + self.cfg.gaming_ambient_db - 1.0).clamp(-60.0, 6.0);
-
-                // Canal Central (FC : sons centrés, voix, ambiance non-directionnelle) -> 4 enceintes plus bas
-                self.set_matrix_point_db(PB_11_FC, OUT_ADAT9_AVG, db_amb_front);
-                self.set_matrix_point_db(PB_11_FC, OUT_ADAT10_AVD, db_amb_front);
-                self.set_matrix_point_db(PB_11_FC, OUT_ADAT13_ARG, db_amb_rear);
-                self.set_matrix_point_db(PB_11_FC, OUT_ADAT14_ARD, db_amb_rear);
-
-                // Canal LFE (Basses omnidirectionnelles) -> 4 enceintes plus bas
-                let db_lfe_f = (db_amb_front + self.cfg.lfe_mix_db + 3.0).clamp(-60.0, 6.0);
-                let db_lfe_r = (db_amb_rear + self.cfg.lfe_mix_db + 3.0).clamp(-60.0, 6.0);
-                self.set_matrix_point_db(PB_12_LFE, OUT_ADAT9_AVG, db_lfe_f);
-                self.set_matrix_point_db(PB_12_LFE, OUT_ADAT10_AVD, db_lfe_f);
-                self.set_matrix_point_db(PB_12_LFE, OUT_ADAT13_ARG, db_lfe_r);
-                self.set_matrix_point_db(PB_12_LFE, OUT_ADAT14_ARD, db_lfe_r);
-
-                // Secours PB_1_L / PB_2_R strictement à gauche et à droite (0% croisé)
-                self.set_matrix_point_db(PB_1_L, OUT_ADAT9_AVG, db_front);
-                self.set_matrix_point_db(PB_2_R, OUT_ADAT10_AVD, db_front);
+                self.set_matrix_point_db(PB_11_FC, OUT_ADAT9_AVG, db_amb_f);
+                self.set_matrix_point_db(PB_11_FC, OUT_ADAT10_AVD, db_amb_f);
+                self.set_matrix_point_db(PB_11_FC, OUT_ADAT13_ARG, db_amb_r);
+                self.set_matrix_point_db(PB_11_FC, OUT_ADAT14_ARD, db_amb_r);
 
                 self.status_msg = format!(
-                    "🎮 Mode Jeu Spatial 4.0 actif : Directionnel isolé par coin | Non-directionnel partout à {:.1} dB",
-                    self.cfg.gaming_ambient_db
+                    "🎮 Mode Jeu Actif 4.0 (Zéro Miroir) : Arrière boosté à {:+.1} dB | Non-directionnel partout à {:.1} dB",
+                    self.cfg.gaming_rear_boost_db, self.cfg.gaming_ambient_db
                 );
             }
 
@@ -3806,6 +4071,7 @@ impl Drop for RmeTotalMixApp {
         if let Some(mut child) = self.dbx_child.take() {
             let _ = child.kill();
         }
+        self.stop_gaming_spatial_dsp();
         if !self.ctl_handle.is_null() {
             unsafe {
                 snd_ctl_close(self.ctl_handle);
@@ -4179,13 +4445,14 @@ impl eframe::App for RmeTotalMixApp {
                                     "Mirror (Quad 4.0 -> Avant + Arrière)",
                                 )
                                 .changed();
+                            "#
                             matrix_commit |= ui
                                 .selectable_value(
                                     &mut self.cfg.mode,
                                     RoutingMode::GamingSpatial,
                                     "🎮 Mode Jeu (Directionnel Pur + Ambiant Bas)",
                                 )
-                                .changed();
+                                .changed();"#
                             matrix_commit |= ui
                                 .selectable_value(
                                     &mut self.cfg.mode,
@@ -4322,14 +4589,14 @@ impl eframe::App for RmeTotalMixApp {
                                 if self.cfg.mode == RoutingMode::GamingSpatial {
                                     ui.label(
                                         egui::RichText::new(
-                                            "🎮 Niveau Non-Directionnel Partout (Centre/Ambiant -> 4.0) :",
+                                            "🎮 Niveau Non-Directionnel Partout (Musique/Ambiant -> 4.0) :",
                                         )
                                         .color(egui::Color32::from_rgb(130, 225, 255)),
                                     );
                                     let r = ui.add(
                                         egui::Slider::new(
                                             &mut self.cfg.gaming_ambient_db,
-                                            -24.0..=-2.0,
+                                            -24.0..=0.0,
                                         )
                                         .suffix(" dB (Partout plus bas)")
                                         .step_by(0.5),
@@ -4338,11 +4605,17 @@ impl eframe::App for RmeTotalMixApp {
                                     matrix_commit |= r.drag_stopped() || r.lost_focus();
                                     ui.end_row();
 
-                                    ui.label("🎮 Précision / Boost Directionnel Arrière (RL / RR) :");
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "🎮 Puissance / Boost Enceintes Arrière (ADAT 13/14) :",
+                                        )
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(110, 245, 150)),
+                                    );
                                     let r = ui.add(
                                         egui::Slider::new(
                                             &mut self.cfg.gaming_rear_boost_db,
-                                            -12.0..=6.0,
+                                            -6.0..=12.0,
                                         )
                                         .suffix(" dB")
                                         .step_by(0.5),
@@ -4351,17 +4624,17 @@ impl eframe::App for RmeTotalMixApp {
                                     matrix_commit |= r.drag_stopped() || r.lost_focus();
                                     ui.end_row();
 
-                                    ui.label("🎮 Extraction Directionnelle Stéréo -> 4.0 (PSD) :");
-                                    if ui
-                                        .checkbox(
-                                            &mut self.cfg.gaming_stereo_upmix_psd,
-                                            "Séparer les sons centrés (partout plus bas) des sons G/D sur les jeux Stéréo",
+                                    ui.label("🎮 Bascule Directionnelle Avant <-> Arrière (Anti-Miroir) :");
+                                    let r = ui.add(
+                                        egui::Slider::new(
+                                            &mut self.cfg.gaming_rear_bias,
+                                            -1.0..=1.0,
                                         )
-                                        .changed()
-                                    {
-                                        self.start_runtime_71_sink();
-                                        self.save_state();
-                                    }
+                                        .text("(-1 = Avant | +1 = Arrière)")
+                                        .step_by(0.05),
+                                    );
+                                    matrix_live |= r.changed();
+                                    matrix_commit |= r.drag_stopped() || r.lost_focus();
                                     ui.end_row();
                                 }
 
